@@ -219,16 +219,19 @@ async function finalizeWithReplay(finalize, input) {
   }
 }
 
-async function processViewerRefreshJob({ job, lookupProvider, finalize }) {
+async function processViewerRefreshJob({ job, lookupProvider, finalize, onFailure = () => {} }) {
   const claim = validateViewerRefreshClaim(job);
+  let stage = "lookup";
   let snapshot;
   try {
     const providerResult = await lookupProvider({
       riotId: `${claim.target.riotName}#${claim.target.riotTag}`,
       areaId: claim.target.chinaServerId,
     });
+    stage = "projection";
     snapshot = projectViewerRefreshSnapshot(claim, providerResult);
   } catch (error) {
+    onFailure(stage, error);
     return finalizeWithReplay(finalize, {
       jobId: claim.id,
       leaseToken: claim.leaseToken,
