@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { unauthorizedReportWorker } from "@/lib/inhouse-report-jobs";
+import { isLzyumiOwnerWorkerRefreshEnabled } from "@/lib/lzyumi-viewer-refresh-runtime";
 import {
   claimNextLzyumiViewerRefreshJob,
   finalizeLzyumiViewerRefreshJob,
@@ -115,7 +116,9 @@ export async function GET(request: Request) {
   if (unauthorizedReportWorker(request)) {
     return json({ message: "Unauthorized" }, { status: 401 });
   }
-  if (!isLzyumiViewerRefreshWorkerEnabled()) {
+  const allowViewerJobs = isLzyumiViewerRefreshWorkerEnabled();
+  const allowOwnerJobs = isLzyumiOwnerWorkerRefreshEnabled();
+  if (!allowViewerJobs && !allowOwnerJobs) {
     return json({ ok: true, job: null });
   }
 
@@ -124,6 +127,8 @@ export async function GET(request: Request) {
     const job = await claimNextLzyumiViewerRefreshJob({
       leaseMs: policy.leaseMs,
       maxConcurrentJobs: policy.maxConcurrentJobs,
+      allowViewerJobs,
+      allowOwnerJobs,
     });
     return json({ ok: true, job });
   } catch {

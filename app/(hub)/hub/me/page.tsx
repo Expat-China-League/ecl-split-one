@@ -2,6 +2,7 @@ import { HubShell } from "../_components/HubShell";
 import PlayerProfileView from "@/components/account/PlayerProfileView";
 import { isRiotIdPrivacyEnabled } from "@/lib/riot-id-publication";
 import { isLzyumiRefreshPermitEnabled } from "@/lib/lzyumi-refresh-permit-runtime";
+import { isLzyumiOwnerWorkerRefreshEnabled } from "@/lib/lzyumi-viewer-refresh-runtime";
 import { isPlayerProfileLayoutV2Enabled } from "@/lib/player-profile-layout-runtime";
 
 export const dynamic = "force-dynamic";
@@ -21,6 +22,7 @@ export default function MyProfilePage() {
         layoutV2Enabled={playerProfileLayoutV2Enabled}
         riotIdPrivacyEnabled={isRiotIdPrivacyEnabled()}
         manualRefreshPermitsEnabled={isLzyumiRefreshPermitEnabled()}
+        ownerWorkerRefreshEnabled={isLzyumiOwnerWorkerRefreshEnabled()}
       />
     </HubShell>
   );

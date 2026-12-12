@@ -14,6 +14,7 @@ test("registry inventories every active feature flag with operational metadata",
     [
       "CHINA_STATS_BROKER_ENABLED",
       "LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED",
+    "LZYUMI_OWNER_WORKER_REFRESH_ENABLED",
       "LZYUMI_VIEWER_REFRESH_ENABLED",
       "PLAYER_PROFILE_LAYOUT_V2_ENABLED",
       "RIOT_ID_PRIVACY_ENABLED",

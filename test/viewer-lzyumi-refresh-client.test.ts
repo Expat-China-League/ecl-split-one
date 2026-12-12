@@ -163,3 +163,61 @@ test("client rejects a success response bound to a different target", async () =
     assert.equal(result.code, "INVALID_VIEWER_REFRESH_RESPONSE");
   }
 });
+
+test("owner worker refresh uses the owner endpoint without sending a target", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (init?.method === "POST") {
+      return json({ ok: true, state: "queued", jobId, targetProfileId }, 202);
+    }
+    if (url.includes("?jobId=")) {
+      return json({
+        ok: true,
+        state: "success",
+        jobId,
+        targetProfileId,
+        jobStatus: "COMPLETED",
+        terminalCode: "SNAPSHOT_REPLACED",
+      });
+    }
+    return json({ ok: true, state: "ready", targetProfileId });
+  };
+  const options = { scope: "owner" as const, targetProfileId, accessToken, fetcher };
+
+  assert.deepEqual(await getViewerLzyumiRefreshState(options), { status: "ready" });
+  assert.deepEqual(await startViewerLzyumiRefresh(options), { status: "queued", jobId });
+  assert.deepEqual(await getViewerLzyumiRefreshState({ ...options, jobId }), { status: "success", jobId });
+  assert.deepEqual(calls.map(({ url }) => url), [
+    "/api/hub/lzyumi-owner-refresh-jobs",
+    "/api/hub/lzyumi-owner-refresh-jobs",
+    `/api/hub/lzyumi-owner-refresh-jobs?jobId=${jobId}`,
+  ]);
+  assert.equal(calls[1].init?.method, "POST");
+  for (const { init } of calls) {
+    assert.equal(init?.body, undefined);
+    assert.deepEqual(init?.headers, { Authorization: `Bearer ${accessToken}` });
+  }
+});
+
+test("the owner client rejects a completed refresh bound to another profile", async () => {
+  const fetcher: typeof fetch = async () => json({
+    ok: true,
+    state: "success",
+    jobId,
+    targetProfileId: "33333333-3333-4333-8333-333333333333",
+    jobStatus: "COMPLETED",
+    terminalCode: "SNAPSHOT_REPLACED",
+  });
+  const result = await getViewerLzyumiRefreshState({
+    scope: "owner",
+    targetProfileId,
+    jobId,
+    accessToken,
+    fetcher,
+  });
+
+  assert.equal(result.status, "failure");
+  if (result.status === "failure") assert.equal(result.code, "INVALID_VIEWER_REFRESH_RESPONSE");
+});

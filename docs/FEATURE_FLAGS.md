@@ -28,6 +28,7 @@ The concrete project IDs and tokens remain operator-local configuration and are 
 | `china-stats.broker` | `CHINA_STATS_BROKER_ENABLED` | web, report-engine | off | long-lived operational control |
 | `lzyumi.manual-refresh-permits` | `LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED` | web | off | temporary release control |
 | `lzyumi.viewer-refresh` | `LZYUMI_VIEWER_REFRESH_ENABLED` | web, report-engine | off | temporary release control |
+| `lzyumi.owner-worker-refresh` | `LZYUMI_OWNER_WORKER_REFRESH_ENABLED` | web, report-engine | off | temporary release control |
 | `hub.player-profile-v2` | `PLAYER_PROFILE_LAYOUT_V2_ENABLED` | web | on; explicit `false` restores V1 | temporary release control |
 | `riot-id.privacy` | `RIOT_ID_PRIVACY_ENABLED` | web | on (fail closed) | long-lived privacy control |
 

@@ -24,6 +24,20 @@ test("profile routes hide the duplicated shell header only while V2 is active", 
   }
 });
 
+test("both owner layouts use the worker when enabled and reload the saved account profile", async () => {
+  const [ownPage, publicPage, profile] = await Promise.all([
+    readFile("app/(hub)/hub/me/page.tsx", "utf8"),
+    readFile("app/(hub)/hub/players/[slug]/page.tsx", "utf8"),
+    readFile("components/account/PlayerProfileView.tsx", "utf8"),
+  ]);
+
+  assert.match(ownPage, /ownerWorkerRefreshEnabled=\{isLzyumiOwnerWorkerRefreshEnabled\(\)\}/);
+  assert.doesNotMatch(publicPage, /ownerWorkerRefreshEnabled=/);
+  assert.match(profile, /manualRefreshPermitsEnabled: manualRefreshPermitsEnabled \|\| useOwnerWorkerRefresh/);
+  assert.match(profile, /\{!useManualRefresh && showWorkerRefreshAction && \([\s\S]*?onClick=\{refreshWorkerLeagueData\}/);
+  assert.match(profile, /workerRefreshScope === "owner"\) setProfileLoadAttempt\(\(attempt\) => attempt \+ 1\)/);
+});
+
 test("V2 switches the complete profile data context without replacing the legacy layout", async () => {
   const profile = await readFile("components/account/PlayerProfileView.tsx", "utf8");
 
@@ -75,7 +89,7 @@ test("V2 keeps Riot refresh visible beside the hero ranks without duplicating th
 
   assert.match(
     profile,
-    /label="Flex"[\s\S]*onClick=\{isOwnerProfileRoute \? manuallyRefreshLeagueData : refreshViewedLeagueData\}[\s\S]*role="tablist"/,
+    /label="Flex"[\s\S]*onClick=\{useManualRefresh \? manuallyRefreshLeagueData : refreshWorkerLeagueData\}[\s\S]*role="tablist"/,
   );
   assert.equal(profile.match(/Refresh Riot stats/g)?.length, 1);
   assert.doesNotMatch(profile, /id="profile-data-panel"[\s\S]*Refresh ranked/);

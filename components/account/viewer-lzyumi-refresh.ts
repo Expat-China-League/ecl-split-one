@@ -1,4 +1,9 @@
 type ViewerRefreshFetcher = typeof fetch;
+type RefreshScope = "viewer" | "owner";
+
+function refreshJobsEndpoint(scope: RefreshScope) {
+  return `/api/hub/lzyumi-${scope}-refresh-jobs`;
+}
 
 export type ViewerLzyumiRefreshResult =
   | { status: "hidden"; code: string }
@@ -33,6 +38,7 @@ function validDate(value: unknown) {
 function rejectedViewerRefresh(
   response: Response,
   value: unknown,
+  scope: RefreshScope,
 ): ViewerLzyumiRefreshResult {
   const body = isRecord(value) ? value : {};
   const code = typeof body.code === "string" ? body.code : `HTTP_${response.status}`;
@@ -65,12 +71,12 @@ function rejectedViewerRefresh(
     };
   }
 
-  if (code === "VIEWER_REFRESH_UNAVAILABLE" || code === "QUEUE_FULL") {
+  if (code === "VIEWER_REFRESH_UNAVAILABLE" || code === "OWNER_REFRESH_UNAVAILABLE" || code === "QUEUE_FULL") {
     return {
       status: "unavailable",
       code,
       retryAt: null,
-      message: "Scouting refresh is temporarily unavailable.",
+      message: scope === "owner" ? "Profile refresh is temporarily unavailable." : "Scouting refresh is temporarily unavailable.",
     };
   }
 
@@ -161,19 +167,23 @@ export async function getViewerLzyumiRefreshState({
   jobId,
   fetcher = fetch,
   signal,
+  scope = "viewer",
 }: {
   targetProfileId: string;
   accessToken: string;
   jobId?: string;
   fetcher?: ViewerRefreshFetcher;
   signal?: AbortSignal;
+  scope?: RefreshScope;
 }): Promise<ViewerLzyumiRefreshResult> {
-  const search = new URLSearchParams({ targetProfileId });
+  const search = new URLSearchParams();
+  if (scope === "viewer") search.set("targetProfileId", targetProfileId);
   if (jobId) search.set("jobId", jobId);
+  const endpoint = refreshJobsEndpoint(scope);
 
   let response: Response;
   try {
-    response = await fetcher(`/api/hub/lzyumi-viewer-refresh-jobs?${search}`, {
+    response = await fetcher(search.size ? `${endpoint}?${search}` : endpoint, {
       cache: "no-store",
       headers: { Authorization: `Bearer ${accessToken}` },
       signal,
@@ -191,39 +201,43 @@ export async function getViewerLzyumiRefreshState({
   const body = await readJson(response);
   return response.ok
     ? acceptedViewerRefresh(body, targetProfileId)
-    : rejectedViewerRefresh(response, body);
+    : rejectedViewerRefresh(response, body, scope);
 }
 
 export async function startViewerLzyumiRefresh({
   targetProfileId,
   accessToken,
   fetcher = fetch,
+  scope = "viewer",
 }: {
   targetProfileId: string;
   accessToken: string;
   fetcher?: ViewerRefreshFetcher;
+  scope?: RefreshScope;
 }): Promise<ViewerLzyumiRefreshResult> {
   let response: Response;
   try {
-    response = await fetcher("/api/hub/lzyumi-viewer-refresh-jobs", {
+    response = await fetcher(refreshJobsEndpoint(scope), {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
         Authorization: `Bearer ${accessToken}`,
+        ...(scope === "viewer" ? { "Content-Type": "application/json" } : {}),
       },
-      body: JSON.stringify({ targetProfileId }),
+      ...(scope === "viewer" ? { body: JSON.stringify({ targetProfileId }) } : {}),
     });
   } catch {
     return {
       status: "failure",
       code: "ENQUEUE_NETWORK_ERROR",
       retryAt: null,
-      message: "Scouting refresh could not be started. The previous snapshot was kept.",
+      message: scope === "owner"
+        ? "Profile refresh could not be started. The previous snapshot was kept."
+        : "Scouting refresh could not be started. The previous snapshot was kept.",
     };
   }
 
   const body = await readJson(response);
   return response.ok
     ? acceptedViewerRefresh(body, targetProfileId)
-    : rejectedViewerRefresh(response, body);
+    : rejectedViewerRefresh(response, body, scope);
 }

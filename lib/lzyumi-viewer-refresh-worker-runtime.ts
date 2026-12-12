@@ -247,13 +247,18 @@ export async function claimNextLzyumiViewerRefreshJob({
   now = new Date(),
   leaseMs,
   maxConcurrentJobs,
+  allowOwnerJobs = false,
+  allowViewerJobs = true,
   database = prisma,
 }: {
   now?: Date;
   leaseMs: number;
   maxConcurrentJobs: number;
+  allowOwnerJobs?: boolean;
+  allowViewerJobs?: boolean;
   database?: typeof prisma;
 }): Promise<LzyumiViewerRefreshClaim | null> {
+  if (!allowOwnerJobs && !allowViewerJobs) return null;
   if (!Number.isFinite(now.getTime())) throw new Error("now must be a valid date.");
   if (
     !Number.isSafeInteger(leaseMs) ||
@@ -299,7 +304,11 @@ export async function claimNextLzyumiViewerRefreshJob({
         FROM public.lzyumi_viewer_refresh_jobs
         WHERE status = 'PENDING'::public."LzyumiViewerRefreshJobStatus"
           AND attempt_count = 0
-        ORDER BY requested_at ASC
+          AND (
+            (${allowOwnerJobs} AND requester_profile_id = target_profile_id)
+            OR (${allowViewerJobs} AND requester_profile_id <> target_profile_id)
+          )
+        ORDER BY (requester_profile_id = target_profile_id) DESC, requested_at ASC, id ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       `);

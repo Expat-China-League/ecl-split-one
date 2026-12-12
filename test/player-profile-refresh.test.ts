@@ -83,8 +83,9 @@ test("the owner refresh card uses concise player-facing copy", async () => {
   assert.doesNotMatch(source, /This sends a fixed ECL\.GG request/);
 });
 
-test("the owner route passes the server-side permit flag to the profile view", async (t) => {
-  const previous = process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED;
+test("the owner route passes independent server-side worker and permit flags", async (t) => {
+  const previousPermit = process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED;
+  const previousWorker = process.env.LZYUMI_OWNER_WORKER_REFRESH_ENABLED;
   // The route test runs directly in Node, outside Next's CSS module loader.
   const loader = createRequire(import.meta.url);
   const css = loader.resolve("../components/account/ProfileMatchHistoryList.module.css");
@@ -98,23 +99,32 @@ test("the owner route passes the server-side permit flag to the profile view", a
 
   try {
     process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED = "true";
+    process.env.LZYUMI_OWNER_WORKER_REFRESH_ENABLED = "false";
     const enabledPage = MyProfilePage();
     assert.equal(
       enabledPage.props.children.props.manualRefreshPermitsEnabled,
       true,
     );
+    assert.equal(enabledPage.props.children.props.ownerWorkerRefreshEnabled, false);
 
     process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED = "false";
+    process.env.LZYUMI_OWNER_WORKER_REFRESH_ENABLED = "true";
     const disabledPage = MyProfilePage();
     assert.equal(
       disabledPage.props.children.props.manualRefreshPermitsEnabled,
       false,
     );
+    assert.equal(disabledPage.props.children.props.ownerWorkerRefreshEnabled, true);
   } finally {
-    if (previous === undefined) {
+    if (previousPermit === undefined) {
       delete process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED;
     } else {
-      process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED = previous;
+      process.env.LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED = previousPermit;
+    }
+    if (previousWorker === undefined) {
+      delete process.env.LZYUMI_OWNER_WORKER_REFRESH_ENABLED;
+    } else {
+      process.env.LZYUMI_OWNER_WORKER_REFRESH_ENABLED = previousWorker;
     }
   }
 });
