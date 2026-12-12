@@ -99,7 +99,7 @@ export async function POST(request: Request) {
   if (!account) return json({ message: "Not authenticated" }, 401);
 
   // The target is derived from the authenticated account. The request has no input fields.
-  if (new URL(request.url).search || request.body) {
+  if (new URL(request.url).search || (await request.text().catch(() => null)) !== "") {
     return json({ message: "This endpoint does not accept an input body or query parameters" }, 400);
   }
 
