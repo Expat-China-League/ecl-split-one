@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { resolveBooleanFeatureFlag } from "@/lib/feature-flags";
 import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
+import { LzyumiBrowserContractError } from "@/lib/lzyumi-browser-contract";
 import { prisma } from "@/lib/prisma";
 import {
   resolveLzyumiSnapshotRefresh,
@@ -576,6 +577,16 @@ export async function finalizeLzyumiViewerRefreshJob({
       },
     );
     if (refresh.status === "rejected") {
+      const error = refresh.error;
+      const failure = error instanceof LzyumiBrowserContractError
+        ? { endpoint: error.endpoint, kind: error.kind }
+        : { kind: error.code };
+      console.warn(JSON.stringify({
+        schemaVersion: 1,
+        event: "ecl.lzyumi.viewer-refresh-failure",
+        stage: "snapshot-validation",
+        ...failure,
+      }));
       const identityFailure = [
         "IDENTITY_MISMATCH",
         "OPEN_ID_MISMATCH",

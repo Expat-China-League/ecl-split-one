@@ -1742,6 +1742,22 @@ async function lookupVerifiedProviderProfile({ riotId: requestedRiotId, areaId, 
   };
 }
 
+function recordViewerRefreshFailure(stage, error) {
+  const code = String(error?.code ?? "");
+  const timeout = error?.name === "TimeoutError";
+  const timeoutMethod = timeout ? clean(error?.message).split(":", 1)[0] : "";
+  const timeoutStages = { "page.waitForFunction": "provider-page", "page.waitForResponse": "provider-response" };
+  console.warn(JSON.stringify({
+    schemaVersion: 1,
+    event: "ecl.lzyumi.viewer-refresh-failure",
+    stage,
+    failure: timeout ? "timeout" : classifyLzyumiLookupFailure(error),
+    timeoutAt: Object.hasOwn(timeoutStages, timeoutMethod) ? timeoutStages[timeoutMethod] : undefined,
+    code: /^(?:[0-9]{1,3}|identity_not_found|identity_mismatch)$/.test(code) ? code : undefined,
+    reason: ["identity-mismatch", "malformed-history"].includes(error?.reason) ? error.reason : undefined,
+  }));
+}
+
 async function loadViewerRefreshHistory({ riotId: requestedRiotId, areaId, openId, profile }) {
   const verifiedPlayer = providerLookupPlayer(requestedRiotId, areaId, openId);
   if (!sourceMatchesExpectedIdentity({
@@ -1774,9 +1790,11 @@ async function loadViewerRefreshHistory({ riotId: requestedRiotId, areaId, openI
     fetchQueue(3),
     fetchProviderRecentStats(openId, areaId),
   ]);
-  const queueOutcome = (outcome) => outcome.status === "fulfilled"
-    ? { status: "available", value: outcome.value }
-    : { status: "unavailable" };
+  const queueOutcome = (stage, outcome) => {
+    if (outcome.status === "fulfilled") return { status: "available", value: outcome.value };
+    recordViewerRefreshFailure(stage, outcome.reason);
+    return { status: "unavailable" };
+  };
 
   return {
     resolvedRiotId: clean(profile.battleInfo?.nameInfoNew),
@@ -1786,8 +1804,8 @@ async function loadViewerRefreshHistory({ riotId: requestedRiotId, areaId, openI
       ? { status: "available", value: recent.value }
       : { status: "unavailable" },
     queues: {
-      SOLO_DUO: queueOutcome(solo),
-      FLEX: queueOutcome(flex),
+      SOLO_DUO: queueOutcome("solo-duo", solo),
+      FLEX: queueOutcome("flex", flex),
     },
   };
 }
@@ -2632,6 +2650,7 @@ async function processNextViewerRefreshJob() {
   const result = await processViewerRefreshJob({
     job,
     lookupProvider: lookupViewerRefreshSnapshot,
+    onFailure: recordViewerRefreshFailure,
     finalize: async (input) => {
       const response = await sitePost(
         "/api/jobs/lzyumi-viewer-refresh",
