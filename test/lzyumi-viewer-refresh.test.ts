@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import {
+  enqueueLzyumiOwnerRefresh,
+  inspectLzyumiOwnerRefresh,
+  readLzyumiOwnerRefreshJobStatus,
+  readLzyumiOwnerRefreshPolicy,
+} from "../lib/lzyumi-owner-refresh-runtime";
 
 import {
   evaluateLzyumiViewerRefreshRequest,
@@ -242,7 +248,8 @@ type FakeJob = {
   id: string;
   requesterProfileId: string;
   targetProfileId: string;
-  status: "PENDING" | "PROCESSING" | "COMPLETED";
+  status: "PENDING" | "PROCESSING" | "COMPLETED" | "CANCELLED";
+  terminalCode?: string;
   requestedAt: Date;
   attemptedAt: Date | null;
 };
@@ -256,6 +263,7 @@ function sqlText(query: SqlLike) {
 
 class ViewerRefreshFakeDatabase {
   jobs: FakeJob[] = [];
+  legacyOwnerPermits: Date[] = [];
   private transactionTail: Promise<void> = Promise.resolve();
 
   private profiles = new Map([
@@ -278,7 +286,7 @@ class ViewerRefreshFakeDatabase {
       userId: "target-user",
       accountStatus: "ACTIVE",
       verificationStatus: "VERIFIED",
-      kookId: "kook-target",
+      kookId: null,
       riotName: "SyntheticTarget",
       riotTag: "T100",
       chinaServerId: 1,
@@ -311,34 +319,51 @@ class ViewerRefreshFakeDatabase {
     }
   };
 
+  lzyumiViewerRefreshJob = {
+    findUnique: async ({ where }: { where: { id: string; targetProfileId: string } }) => {
+      const job = this.jobs.find((row) => row.id === where.id && row.targetProfileId === where.targetProfileId);
+      return job ? { ...job, terminalCode: null } : null;
+    },
+  };
+
   private transaction() {
     return {
       accountProfile: { findUnique: this.accountProfile.findUnique },
       $queryRaw: async (query: { strings?: readonly string[]; values?: unknown[] }) => {
         const text = sqlText(query);
         const values = query.values ?? [];
-        if (text.includes("ORDER BY requested_at ASC")) {
+        const ownerJob = (job: FakeJob) => job.requesterProfileId === job.targetProfileId;
+        if (text.includes("ORDER BY requested_at ASC") || text.includes("AS owner_requested")) {
           return this.jobs
             .filter((job) =>
               job.targetProfileId === values[0] &&
               (job.status === "PENDING" || job.status === "PROCESSING")
             )
-            .map((job) => ({ id: job.id, status: job.status }));
+            .map((job) => ({ id: job.id, status: job.status, owner_requested: ownerJob(job) }));
         }
-        if (text.includes("COUNT(*)::bigint") && text.includes("target_profile_id")) {
+        if (text.includes("AS owner_attempts")) {
+          const targetJobs = this.jobs.filter((job) => ownerJob(job) && job.targetProfileId === values[0]);
+          const times = [...this.legacyOwnerPermits, ...targetJobs.map((job) => this.effectiveAt(job))];
+          if (text.includes("SELECT MAX(issued_at) AS latest")) {
+            return [{ latest: times.length ? new Date(Math.max(...times.map((date) => date.getTime()))) : null }];
+          }
+          return [this.windowDates(times.filter((date) => date >= (values[1] as Date)))];
+        }
+        if (text.includes("COUNT(*)::bigint") && text.includes("WHERE target_profile_id")) {
           return [this.windowRow(this.jobs.filter((job) =>
-            job.targetProfileId === values[0] && this.effectiveAt(job) >= (values[1] as Date)
+            !ownerJob(job) && job.targetProfileId === values[0] && this.effectiveAt(job) >= (values[1] as Date)
           ))];
         }
-        if (text.includes("COUNT(*)::bigint") && text.includes("requester_profile_id")) {
+        if (text.includes("COUNT(*)::bigint") && text.includes("WHERE requester_profile_id")) {
           return [this.windowRow(this.jobs.filter((job) =>
-            job.requesterProfileId === values[0] && this.effectiveAt(job) >= (values[1] as Date)
+            !ownerJob(job) && job.requesterProfileId === values[0] && this.effectiveAt(job) >= (values[1] as Date)
           ))];
         }
         if (text.includes("COUNT(*)::bigint") && text.includes("status IN")) {
-          const count = this.jobs.filter((job) =>
-            job.status === "PENDING" || job.status === "PROCESSING"
-          ).length;
+          const countingOwners = text.includes("requester_profile_id = target_profile_id");
+          const count = this.jobs.filter((job) => (
+            (job.status === "PENDING" || job.status === "PROCESSING") && ownerJob(job) === countingOwners
+          )).length;
           return [{ count: BigInt(count) }];
         }
         throw new Error(`Unhandled fake query: ${text}`);
@@ -349,6 +374,16 @@ class ViewerRefreshFakeDatabase {
           ? tagValues
           : (query as { values?: unknown[] }).values ?? [];
         if (text.includes("pg_advisory_xact_lock")) return 1;
+        if (text.includes("SNAPSHOT_SUPERSEDED") && text.includes("CANCELLED")) {
+          const job = this.jobs.find((candidate) =>
+            candidate.id === values[2] && candidate.targetProfileId === values[3] &&
+            candidate.status === "PENDING" && candidate.requesterProfileId !== candidate.targetProfileId
+          );
+          if (!job) return 0;
+          job.status = "CANCELLED";
+          job.terminalCode = "SNAPSHOT_SUPERSEDED";
+          return 1;
+        }
         if (text.includes("INSERT INTO public.lzyumi_viewer_refresh_jobs")) {
           this.jobs.push({
             id: String(values[0]),
@@ -370,9 +405,13 @@ class ViewerRefreshFakeDatabase {
   }
 
   private windowRow(jobs: FakeJob[]) {
-    const times = jobs.map((job) => this.effectiveAt(job).getTime());
+    return this.windowDates(jobs.map((job) => this.effectiveAt(job)));
+  }
+
+  private windowDates(dates: Date[]) {
+    const times = dates.map((date) => date.getTime());
     return {
-      count: BigInt(jobs.length),
+      count: BigInt(dates.length),
       oldest: times.length ? new Date(Math.min(...times)) : null,
       latest: times.length ? new Date(Math.max(...times)) : null,
     };
@@ -513,6 +552,7 @@ test("viewer job status requires an eligible requester and exact target binding"
 });
 
 type WorkerJob = {
+  ownerRequested?: boolean;
   id: string;
   targetProfileId: string;
   status: "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED" | "SKIPPED" | "CANCELLED";
@@ -605,9 +645,13 @@ class ViewerWorkerFakeDatabase {
           }];
         }
         if (text.includes("attempt_count = 0") && text.includes("SKIP LOCKED")) {
+          assert.ok(text.includes("ORDER BY (requester_profile_id = target_profile_id) DESC"));
+          const [allowOwnerJobs, allowViewerJobs] = values;
           const job = this.jobs
-            .filter((candidate) => candidate.status === "PENDING" && candidate.attemptCount === 0)
-            .sort((left, right) => left.requestedAt.getTime() - right.requestedAt.getTime())[0];
+            .filter((candidate) => candidate.status === "PENDING" && candidate.attemptCount === 0 &&
+              (candidate.ownerRequested ? allowOwnerJobs : allowViewerJobs))
+            .sort((left, right) => Number(Boolean(right.ownerRequested)) - Number(Boolean(left.ownerRequested)) ||
+              left.requestedAt.getTime() - right.requestedAt.getTime())[0];
           return job ? [{ id: job.id, target_profile_id: job.targetProfileId }] : [];
         }
         throw new Error(`Unhandled worker fake query: ${text}`);
@@ -899,10 +943,157 @@ test("public profile viewer refresh stays server-flagged and separate from the o
     page,
     /viewerRefreshEnabled=\{isLzyumiViewerRefreshEnabled\(\)\}/,
   );
-  assert.match(view, /!isOwnerProfileRoute && viewerRefreshResult/);
-  assert.match(view, /isOwnerProfileRoute &&/);
+  assert.match(view, /useOwnerWorkerRefresh = isOwnerProfileRoute && ownerWorkerRefreshEnabled/);
+  assert.match(view, /useManualRefresh = isOwnerProfileRoute && !useOwnerWorkerRefresh/);
   assert.match(view, /getViewerLzyumiRefreshState/);
   assert.match(view, /router\.refresh\(\)/);
+});
+
+const ownerEnvironment = {
+  LZYUMI_OWNER_WORKER_REFRESH_ENABLED: "true",
+  LZYUMI_VIEWER_REFRESH_MAX_PENDING_JOBS: "1",
+  LZYUMI_MANUAL_REFRESH_PERMIT_TTL_MS: "120000",
+  LZYUMI_MANUAL_REFRESH_PROFILE_COOLDOWN_MS: "300000",
+  LZYUMI_MANUAL_REFRESH_REQUESTER_COOLDOWN_MS: "60000",
+  LZYUMI_MANUAL_REFRESH_REQUESTER_WINDOW_MS: "86400000",
+  LZYUMI_MANUAL_REFRESH_REQUESTER_MAX_PERMITS: "20",
+};
+
+test("owner refresh derives the target without KOOK linkage and protects job status", async () => {
+  const database = new ViewerRefreshFakeDatabase();
+  const ownerPolicy = readLzyumiOwnerRefreshPolicy(ownerEnvironment);
+  const request = { requesterUserId: "target-user", policy: ownerPolicy, now, database: database as never };
+  assert.deepEqual(await inspectLzyumiOwnerRefresh(request), { status: "ready", targetProfileId: targetId });
+  assert.equal(database.jobs.length, 0);
+  const [first, second] = await Promise.all([
+    enqueueLzyumiOwnerRefresh(request),
+    enqueueLzyumiOwnerRefresh(request),
+  ]);
+  assert.equal(database.jobs.length, 1);
+  assert.deepEqual([first.status, second.status].sort(), ["deduplicated", "queued"]);
+  const [job] = database.jobs;
+  assert.equal(job.targetProfileId, targetId);
+  assert.equal(job.requesterProfileId, targetId);
+  assert.equal((await readLzyumiOwnerRefreshJobStatus({
+    requesterUserId: "target-user", jobId: job.id, database: database as never,
+  })).status, "found");
+  assert.deepEqual(await readLzyumiOwnerRefreshJobStatus({
+    requesterUserId: "viewer-one-user", jobId: job.id, database: database as never,
+  }), { status: "rejected", code: "JOB_UNAVAILABLE" });
+  job.status = "COMPLETED";
+  assert.equal((await enqueueLzyumiViewerRefresh({
+    requesterUserId: "viewer-one-user", targetProfileId: targetId, policy, now, database: database as never,
+  })).status, "queued");
+});
+
+test("owner requests replace pending viewer work while retaining its quota history", async () => {
+  const database = new ViewerRefreshFakeDatabase();
+  const viewer = await enqueueLzyumiViewerRefresh({
+    requesterUserId: "viewer-one-user", targetProfileId: targetId, policy, now, database: database as never,
+  });
+  assert.equal(viewer.status, "queued");
+  const [original] = database.jobs;
+  const ownerPolicy = readLzyumiOwnerRefreshPolicy(ownerEnvironment);
+  const request = { requesterUserId: "target-user", policy: ownerPolicy, now, database: database as never };
+  assert.deepEqual(await inspectLzyumiOwnerRefresh(request), { status: "ready", targetProfileId: targetId });
+  const promoted = await enqueueLzyumiOwnerRefresh(request);
+  assert.equal(promoted.status, "queued");
+  assert.equal(database.jobs.length, 2);
+  assert.equal(original.requesterProfileId, viewerOneId);
+  assert.equal(original.requestedAt, now);
+  assert.equal(original.status, "CANCELLED");
+  assert.equal(original.terminalCode, "SNAPSHOT_SUPERSEDED");
+  assert.ok(promoted.status === "queued" && promoted.jobId !== original.id);
+
+  database.jobs[1].status = "COMPLETED";
+  const nextViewer = await enqueueLzyumiViewerRefresh({
+    requesterUserId: "viewer-one-user", targetProfileId: targetId, policy, now, database: database as never,
+  });
+  assert.equal(nextViewer.status, "rejected");
+  assert.ok(nextViewer.status === "rejected" && nextViewer.code === "TARGET_COOLDOWN");
+});
+
+test("recent legacy owner permits still count against the owner worker cooldown", async () => {
+  const database = new ViewerRefreshFakeDatabase();
+  database.legacyOwnerPermits.push(new Date(now.getTime() - minute));
+  const ownerPolicy = readLzyumiOwnerRefreshPolicy(ownerEnvironment);
+  const result = await enqueueLzyumiOwnerRefresh({
+    requesterUserId: "target-user", policy: ownerPolicy, now, database: database as never,
+  });
+  assert.deepEqual(result, {
+    status: "rejected",
+    code: "TARGET_COOLDOWN",
+    retryAt: new Date(now.getTime() + 4 * minute),
+  });
+  assert.equal(database.jobs.length, 0);
+});
+
+test("the worker claims an owner job before viewer work and saves the coherent snapshot", async () => {
+  const database = new ViewerWorkerFakeDatabase();
+  const olderViewer = database.jobs[0];
+  database.jobs.push({
+    ...olderViewer,
+    id: "00000000-0000-4000-8000-000000000011",
+    ownerRequested: true,
+    requestedAt: new Date(now.getTime() + minute),
+  });
+  olderViewer.targetProfileId = viewerOneId;
+  const claim = await claimNextLzyumiViewerRefreshJob({
+    now: new Date(now.getTime() + minute),
+    leaseMs: 5 * minute,
+    maxConcurrentJobs: 1,
+    allowOwnerJobs: true,
+    allowViewerJobs: true,
+    database: database as never,
+  });
+  assert.equal(claim?.id, database.jobs[1].id);
+  assert.equal(olderViewer.status, "PENDING");
+  assert.ok(claim);
+  const finalized = await finalizeLzyumiViewerRefreshJob({
+    now: new Date(now.getTime() + minute),
+    input: {
+      jobId: claim.id,
+      leaseToken: claim.leaseToken,
+      outcome: { status: "SUCCEEDED", expectedTarget: claim.target, snapshot: viewerWorkerSnapshot() },
+    },
+    database: database as never,
+  });
+  assert.equal(finalized.status, "COMPLETED");
+  assert.equal(finalized.terminalCode, "SNAPSHOT_REPLACED");
+  assert.ok(database.profile.lzyumiLastLookupAt);
+});
+
+test("disabled worker modes leave the other mode's pending work unclaimed", async () => {
+  const ownerJobs = new ViewerWorkerFakeDatabase();
+  ownerJobs.jobs[0].ownerRequested = true;
+  const viewerJobs = new ViewerWorkerFakeDatabase();
+  const settings = { now, leaseMs: 5 * minute, maxConcurrentJobs: 1 };
+  assert.equal(await claimNextLzyumiViewerRefreshJob({
+    ...settings, database: ownerJobs as never, allowViewerJobs: true, allowOwnerJobs: false,
+  }), null);
+  assert.equal(await claimNextLzyumiViewerRefreshJob({
+    ...settings, database: viewerJobs as never, allowViewerJobs: false, allowOwnerJobs: true,
+  }), null);
+  assert.equal(ownerJobs.jobs[0].attemptCount, 0);
+  assert.equal(viewerJobs.jobs[0].attemptCount, 0);
+});
+
+test("owner endpoint authenticates before allowing requests and the migration binds the owner mode", async () => {
+  const [{ GET, POST }, migration, route] = await Promise.all([
+    import("../app/api/hub/lzyumi-owner-refresh-jobs/route"),
+    readFile("prisma/migrations/20261213000000_add_lzyumi_owner_worker_refresh/migration.sql", "utf8"),
+    readFile("app/api/hub/lzyumi-owner-refresh-jobs/route.ts", "utf8"),
+  ]);
+  const url = "http://localhost/api/hub/lzyumi-owner-refresh-jobs";
+  const status = await GET(new Request(url));
+  const submit = await POST(new Request(url, { method: "POST", body: '{"targetProfileId":"foreign"}' }));
+  assert.equal(status.status, 401);
+  assert.equal(submit.status, 401);
+  assert.equal(submit.headers.get("cache-control"), "private, no-store");
+  assert.match(route, /requesterUserId: account.id/);
+  assert.match(route, /request.body/);
+  assert.match(migration, /owner_requested BOOLEAN NOT NULL DEFAULT false/);
+  assert.ok(migration.includes("CHECK (owner_requested = (requester_profile_id = target_profile_id))"));
 });
 
 test("viewer refresh route rejects unauthenticated requests and accepts only targetProfileId", async () => {

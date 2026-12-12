@@ -1206,7 +1206,9 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
   const savedOpenId = clean(player.openId);
   const bareName = clean(player.riotName);
   const lookupNames = [bareName, riotId(player)].filter(Boolean);
-  const attempts = savedOpenId && lookupOrder !== "default"
+  const useSavedOpenIdFirst = lookupOrder === "open-id-only" || lookupOrder === "open-id-then-name";
+  const advanceOnNotFound = lookupOrder === "name-then-riot-id" || lookupOrder === "open-id-then-name";
+  const attempts = savedOpenId && useSavedOpenIdFirst
     ? [{ nickname: "", openId: savedOpenId }]
     : savedOpenId
     ? [
@@ -1217,8 +1219,10 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
         { nickname: "", openId: savedOpenId },
       ]
     : lookupNames.map((nickname) => ({ nickname, openId: "" }));
-  if (savedOpenId && bareName && lookupOrder === "open-id-then-name") {
-    attempts.push({ nickname: bareName, openId: "", requireResponseIdentity: true });
+  if (savedOpenId && lookupOrder === "open-id-then-name") {
+    attempts.push(...lookupNames.map((nickname) => ({
+      nickname, openId: "", requireResponseIdentity: true,
+    })));
   }
   const seenAttempts = new Set();
 
@@ -1263,6 +1267,8 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
             return history;
           })
           .catch((error) => {
+            // An explicit player miss leaves the remaining identity alternatives usable.
+            if (advanceOnNotFound && error instanceof LzyumiResponseError && error.code === "2") return null;
             // Browser-session failures are infrastructure/authentication errors,
             // not evidence that a player has no match history.
             if (pageFlow || error instanceof LzyumiResponseError) throw error;
@@ -1699,12 +1705,13 @@ function providerLookupPlayer(requestedRiotId, areaId, openId = null) {
   };
 }
 
-async function lookupVerifiedProviderProfile({ riotId: requestedRiotId, areaId }) {
+async function lookupVerifiedProviderProfile({ riotId: requestedRiotId, areaId, lookupOrder = "default" }) {
   const requestedPlayer = providerLookupPlayer(requestedRiotId, areaId);
   const profileSource = await fetchRecentGamesForPlayerViaLzyumi(requestedPlayer, {
     filters: [1],
     allCount: 20,
     allowEmptyGames: true,
+    lookupOrder,
   });
   if (!profileSource?.profile || !profileSource.openId) {
     throw new GameFinderBrokerError("The provider could not verify the exact Riot ID.", {
@@ -1786,7 +1793,7 @@ async function loadViewerRefreshHistory({ riotId: requestedRiotId, areaId, openI
 }
 
 async function lookupViewerRefreshSnapshot(input) {
-  const profile = await lookupVerifiedProviderProfile(input);
+  const profile = await lookupVerifiedProviderProfile({ ...input, lookupOrder: "name-then-riot-id" });
   const history = await loadViewerRefreshHistory({
     riotId: profile.resolvedRiotId,
     areaId: profile.areaId,
@@ -2618,7 +2625,7 @@ async function processNextJob() {
 }
 
 async function processNextViewerRefreshJob() {
-  if (!lzyumiViewerRefreshEnabled()) return false;
+  if (!lzyumiViewerRefreshEnabled() && !resolveBooleanFeatureFlag("lzyumi.owner-worker-refresh")) return false;
   const { job } = await siteGet("/api/jobs/lzyumi-viewer-refresh");
   if (!job) return false;
 

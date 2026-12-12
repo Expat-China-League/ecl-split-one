@@ -398,6 +398,7 @@ export default function PlayerProfileView({
   initialProfile,
   layoutV2Enabled = false,
   manualRefreshPermitsEnabled = false,
+  ownerWorkerRefreshEnabled = false,
   riotIdPrivacyEnabled = true,
   viewerRefreshEnabled = false,
   showPersonalMatchPreview = true,
@@ -405,10 +406,14 @@ export default function PlayerProfileView({
   initialProfile?: AccountProfile;
   layoutV2Enabled?: boolean;
   manualRefreshPermitsEnabled?: boolean;
+  ownerWorkerRefreshEnabled?: boolean;
   riotIdPrivacyEnabled?: boolean;
   viewerRefreshEnabled?: boolean;
   showPersonalMatchPreview?: boolean;
 } = {}) {
+  const isOwnerProfileRoute = !initialProfile;
+  const useOwnerWorkerRefresh = isOwnerProfileRoute && ownerWorkerRefreshEnabled;
+  const useManualRefresh = isOwnerProfileRoute && !useOwnerWorkerRefresh;
   const { status: hubStatus, accessToken, session: hubSession } = useHubBootstrap();
   const [loadedProfile, setLoadedProfile] = useState<AccountProfile | null>(initialProfile ?? null);
   const [hasSession, setHasSession] = useState(Boolean(initialProfile));
@@ -492,7 +497,7 @@ export default function PlayerProfileView({
           refreshCandidate: selectImplicitProfileRefreshCandidate({
             publicProfile: fallbackProfile,
             authenticatedProfile: loaded,
-            manualRefreshPermitsEnabled,
+            manualRefreshPermitsEnabled: manualRefreshPermitsEnabled || useOwnerWorkerRefresh,
           }),
         };
       },
@@ -558,6 +563,7 @@ export default function PlayerProfileView({
     initialProfile,
     manualRefreshPermitsEnabled,
     profileLoadAttempt,
+    useOwnerWorkerRefresh,
   ]);
 
   useEffect(() => {
@@ -596,7 +602,10 @@ export default function PlayerProfileView({
   }, []);
 
   const profile = loadedProfile ?? initialProfile;
-  const viewerTargetNeedsRefresh = Boolean(profile && shouldRefreshStats(profile));
+  const workerRefreshEnabled = initialProfile ? viewerRefreshEnabled : useOwnerWorkerRefresh;
+  const workerRefreshScope = useOwnerWorkerRefresh ? "owner" : "viewer";
+  const workerTargetProfileId = workerRefreshEnabled ? initialProfile?.id ?? profile?.id : undefined;
+  const workerTargetNeedsRefresh = Boolean(profile && shouldRefreshStats(profile));
   const viewerRefreshJobId = viewerRefreshResult && (
     viewerRefreshResult.status === "queued" || viewerRefreshResult.status === "refreshing"
   )
@@ -605,15 +614,14 @@ export default function PlayerProfileView({
 
   useEffect(() => {
     if (
-      !viewerRefreshEnabled ||
-      !initialProfile ||
+      !workerTargetProfileId ||
       !accessToken ||
       hubStatus === "loading"
     ) {
       setViewerRefreshResult(null);
       return;
     }
-    if (!viewerTargetNeedsRefresh) {
+    if (!workerTargetNeedsRefresh) {
       setViewerRefreshResult((current) => current?.status === "success" ? current : null);
       return;
     }
@@ -622,9 +630,10 @@ export default function PlayerProfileView({
     const controller = new AbortController();
     void loadViewerProfileRefresh()
       .then(({ getViewerLzyumiRefreshState }) => getViewerLzyumiRefreshState({
-        targetProfileId: initialProfile.id,
+        targetProfileId: workerTargetProfileId,
         accessToken,
         signal: controller.signal,
+        scope: workerRefreshScope,
       }))
       .then((result) => {
         if (!controller.signal.aborted) {
@@ -639,25 +648,25 @@ export default function PlayerProfileView({
   }, [
     accessToken,
     hubStatus,
-    initialProfile,
-    viewerRefreshEnabled,
-    viewerRefreshJobId,
     viewerRefreshResult,
-    viewerTargetNeedsRefresh,
+    workerRefreshScope,
+    workerTargetNeedsRefresh,
+    workerTargetProfileId,
   ]);
 
   useEffect(() => {
-    if (!initialProfile || !accessToken || !viewerRefreshJobId) return;
+    if (!workerTargetProfileId || !accessToken || !viewerRefreshJobId) return;
 
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       const { getViewerLzyumiRefreshState } = await loadViewerProfileRefresh();
       const result = await getViewerLzyumiRefreshState({
-        targetProfileId: initialProfile.id,
+        targetProfileId: workerTargetProfileId,
         accessToken,
         jobId: viewerRefreshJobId,
         signal: controller.signal,
+        scope: workerRefreshScope,
       });
       if (controller.signal.aborted) return;
       if (result.status === "queued" || result.status === "refreshing") {
@@ -668,14 +677,16 @@ export default function PlayerProfileView({
       if (result.status === "success") {
         setViewerRefreshResult(result);
         setNow(Date.now());
-        router.refresh();
+        if (workerRefreshScope === "owner") setProfileLoadAttempt((attempt) => attempt + 1);
+        else router.refresh();
         return;
       }
       if (result.status === "unavailable") {
         const availability = await getViewerLzyumiRefreshState({
-          targetProfileId: initialProfile.id,
+          targetProfileId: workerTargetProfileId,
           accessToken,
           signal: controller.signal,
+          scope: workerRefreshScope,
         });
         if (controller.signal.aborted) return;
         setViewerRefreshResult(
@@ -703,7 +714,7 @@ export default function PlayerProfileView({
       controller.abort();
       if (timeout) clearTimeout(timeout);
     };
-  }, [accessToken, initialProfile, router, viewerRefreshJobId]);
+  }, [accessToken, router, viewerRefreshJobId, workerRefreshScope, workerTargetProfileId]);
 
   // Auto-report when opened via bot link (?autoreport=1) — redirect to confirm page
   useEffect(() => {
@@ -798,7 +809,6 @@ export default function PlayerProfileView({
   const isKookVerified = profile.verificationStatus === "VERIFIED";
   const verification = profile.kookVerifications?.[0] ?? null;
   const lastUpdatedLabel = formatLastUpdated(profile, now);
-  const isOwnerProfileRoute = !initialProfile;
   const manualRefreshNeeded = shouldRefreshStats(profile);
   const ownerProfileId = profile.id;
   const ownerExpectedRiotId = `${profile.riotName}#${profile.riotTag}`;
@@ -846,10 +856,12 @@ export default function PlayerProfileView({
           : viewerRefreshResult?.status === "success" || statRefreshSucceeded
             ? "Ranked snapshot updated"
             : `Updated ${lastUpdatedLabel}`;
-  const showRankedRefreshAction = isOwnerProfileRoute || Boolean(viewerRefreshResult);
-  const rankedRefreshDisabled = isOwnerProfileRoute
+  const showWorkerRefreshAction = Boolean(viewerRefreshResult) || (useOwnerWorkerRefresh && !manualRefreshNeeded);
+  const showRankedRefreshAction = useManualRefresh || showWorkerRefreshAction;
+  const rankedRefreshDisabled = useManualRefresh
     ? refreshingStats || !manualRefreshNeeded || manualCooldownActive
-    : viewerRefreshActive ||
+    : !viewerRefreshResult ||
+      viewerRefreshActive ||
       viewerCooldownActive ||
       viewerRefreshResult?.status === "unavailable" ||
       viewerRefreshResult?.status === "success";
@@ -946,14 +958,15 @@ export default function PlayerProfileView({
     }
   }
 
-  async function refreshViewedLeagueData() {
-    if (!initialProfile || !accessToken) return;
+  async function refreshWorkerLeagueData() {
+    if (!workerTargetProfileId || !accessToken) return;
     setViewerRefreshStarting(true);
     try {
       const { startViewerLzyumiRefresh } = await loadViewerProfileRefresh();
       const result = await startViewerLzyumiRefresh({
-        targetProfileId: initialProfile.id,
+        targetProfileId: workerTargetProfileId,
         accessToken,
+        scope: workerRefreshScope,
       });
       setViewerRefreshResult(result.status === "hidden" ? null : result);
     } finally {
@@ -1089,7 +1102,7 @@ export default function PlayerProfileView({
                 {showRankedRefreshAction && (
                   <button
                     type="button"
-                    onClick={isOwnerProfileRoute ? manuallyRefreshLeagueData : refreshViewedLeagueData}
+                    onClick={useManualRefresh ? manuallyRefreshLeagueData : refreshWorkerLeagueData}
                     disabled={rankedRefreshDisabled}
                     className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#0f66d8] px-3 py-1.5 text-[9px] font-black uppercase tracking-[0.08em] text-white transition hover:bg-[#247cf0] disabled:cursor-not-allowed disabled:bg-white/[0.07] disabled:text-[#6b7280]"
                   >
@@ -1389,7 +1402,7 @@ export default function PlayerProfileView({
                 })}.
               </p>
             )}
-            {isOwnerProfileRoute && (
+            {useManualRefresh && (
               <div className="mt-4 border-t border-white/[0.08] pt-4">
                 <button
                   type="button"
@@ -1411,17 +1424,12 @@ export default function PlayerProfileView({
                 </button>
               </div>
             )}
-            {!isOwnerProfileRoute && viewerRefreshResult && (
+            {!useManualRefresh && showWorkerRefreshAction && (
               <div className="mt-4 border-t border-white/[0.08] pt-4">
                 <button
                   type="button"
-                  onClick={refreshViewedLeagueData}
-                  disabled={
-                    viewerRefreshActive ||
-                    viewerCooldownActive ||
-                    viewerRefreshResult.status === "unavailable" ||
-                    viewerRefreshResult.status === "success"
-                  }
+                  onClick={refreshWorkerLeagueData}
+                  disabled={rankedRefreshDisabled}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#0f66d8] px-4 py-2.5 text-xs font-black uppercase tracking-[0.1em] text-white transition hover:bg-[#247cf0] disabled:cursor-not-allowed disabled:bg-white/[0.07] disabled:text-[#6b7280]"
                 >
                   <RefreshCw
@@ -1432,11 +1440,13 @@ export default function PlayerProfileView({
                     ? "Refreshing..."
                     : viewerCooldownActive
                       ? "Refresh on cooldown"
-                      : viewerRefreshResult.status === "success"
+                      : viewerRefreshResult?.status === "success"
                         ? "Updated"
-                        : viewerRefreshResult.status === "unavailable"
+                        : viewerRefreshResult?.status === "unavailable"
                           ? "Refresh unavailable"
-                          : "Refresh stats"}
+                          : useOwnerWorkerRefresh && !manualRefreshNeeded
+                            ? "Up to date"
+                            : "Refresh stats"}
                 </button>
               </div>
             )}

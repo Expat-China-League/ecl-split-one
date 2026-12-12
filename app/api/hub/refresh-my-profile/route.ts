@@ -12,6 +12,7 @@ import {
 import { LzyumiBrowserContractError } from "@/lib/lzyumi-browser-contract";
 import { replaceLzyumiSnapshotIfCurrent } from "@/lib/lzyumi-snapshot-write";
 import { ownerRefreshProfileWhere } from "@/lib/owner-refresh-profile";
+import { isLzyumiOwnerWorkerRefreshEnabled } from "@/lib/lzyumi-viewer-refresh-runtime";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "icn1";
@@ -27,6 +28,10 @@ export async function POST(request: Request) {
   const account = await getAccountFromRequest(request);
   if (!account) {
     return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
+  }
+
+  if (isLzyumiOwnerWorkerRefreshEnabled()) {
+    return NextResponse.json({ ok: false, code: "OWNER_WORKER_REFRESH_REQUIRED" }, { status: 409 });
   }
 
   let body: {

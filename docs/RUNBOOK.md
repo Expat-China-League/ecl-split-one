@@ -429,6 +429,14 @@ Run this gate before requesting authorization for every production schema migrat
 
 Useful read-only worker probe syntax is documented in the root README. Provider probes may still expose personal/provider data, so use a known approved test identity and do not commit their output.
 
+#### Owner worker refresh rollout
+
+Apply the owner queue migration in a disposable preview before applying it to production. Check that pre-existing viewer rows and old viewer inserts still work, owner rows require the same requester and target, only one active job can exist per target, and browser roles retain their restricted grants.
+
+Enable `LZYUMI_OWNER_WORKER_REFRESH_ENABLED` on preview web and its Report Engine. Verify the owner's existing cooldown and request budget, owner-only enqueue and status, and a worker-backed refresh through `/hub/me` that advances the snapshot timestamp. For production, apply the reviewed migration before enabling the flag. Verify one authenticated owner refresh and a `COMPLETED/SNAPSHOT_REPLACED` terminal result.
+
+To return to the previous owner path, disable the web flag first and let claimed owner work finish before disabling owner polling. Retain the additive schema and job history for recovery.
+
 ### Lzyumi access triage
 
 Classify Lzyumi failures before changing tokens, building a companion flow, or concluding that history is empty:

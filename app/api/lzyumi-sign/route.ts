@@ -4,6 +4,7 @@ import { buildLzyumiEndpointUrl } from "@/lib/lzyumi-browser-contract";
 import { buildLzyumiIdentityAttempts } from "@/lib/lzyumi-browser-identity";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { prisma } from "@/lib/prisma";
+import { isLzyumiOwnerWorkerRefreshEnabled } from "@/lib/lzyumi-viewer-refresh-runtime";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "icn1";
@@ -28,6 +29,10 @@ export async function GET(req: NextRequest) {
     const account = await getAccountFromRequest(req);
     if (!account) {
       return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
+    }
+
+    if (isLzyumiOwnerWorkerRefreshEnabled()) {
+      return NextResponse.json({ ok: false, code: "OWNER_WORKER_REFRESH_REQUIRED" }, { status: 409 });
     }
 
     const profile = await prisma.accountProfile.findUnique({

@@ -503,6 +503,7 @@ model LzyumiViewerRefreshJob {
   targetProfileId    String                           @map("target_profile_id")
   requesterProfile   AccountProfile                   @relation("LzyumiViewerRefreshJobRequester", fields: [requesterProfileId], references: [id], onDelete: Restrict)
   targetProfile      AccountProfile                   @relation("LzyumiViewerRefreshJobTarget", fields: [targetProfileId], references: [id], onDelete: Restrict)
+  ownerRequested     Boolean                          @default(false) @map("owner_requested")
   status             LzyumiViewerRefreshJobStatus     @default(PENDING)
   attemptCount       Int                              @default(0) @map("attempt_count")
   leaseTokenHash     String?                          @unique @map("lease_token_hash")

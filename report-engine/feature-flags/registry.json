@@ -39,6 +39,19 @@
     "cleanupCondition": "Reclassify or remove after the viewer refresh path is fully released and its rollback window closes."
   },
   {
+    "key": "lzyumi.owner-worker-refresh",
+    "environmentKey": "LZYUMI_OWNER_WORKER_REFRESH_ENABLED",
+    "type": "boolean",
+    "category": "release",
+    "owner": "profile-refresh",
+    "runtimes": ["web", "report-engine"],
+    "parserByRuntime": { "web": "exact-true", "report-engine": "normalized-true" },
+    "safeFallback": false,
+    "lifecycle": "temporary",
+    "description": "Queues the authenticated owner's profile refresh in the Report Engine.",
+    "cleanupCondition": "Remove with the signed-browser owner refresh after an approved rollback window."
+  },
+  {
     "key": "hub.player-profile-v2",
     "environmentKey": "PLAYER_PROFILE_LAYOUT_V2_ENABLED",
     "type": "boolean",

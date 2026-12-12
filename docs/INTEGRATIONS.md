@@ -120,6 +120,12 @@ Never place a token, cookie, login, signed URL, provider response containing pla
 
 ## KOOK
 
+### Owner profile refresh through Report Engine
+
+`LZYUMI_OWNER_WORKER_REFRESH_ENABLED` selects the worker-backed action on `/hub/me`. The authenticated `POST /api/hub/lzyumi-owner-refresh-jobs` derives the target from the caller's ECL profile. GET accepts an optional job ID for that same profile. The response uses the existing refresh status contract and the owner UI reloads the authenticated profile after `COMPLETED/SNAPSHOT_REPLACED`.
+
+The shared ledger distinguishes owner and viewer jobs and enforces one active job per target. Owner requests use their own profile and requester budgets. The same worker verifies the full Riot ID, server, and saved `openId` before the atomic snapshot replacement. If the flag is off, `/hub/me` uses the existing owner refresh configuration.
+
 ### Ownership split
 
 The adjacent `ecl-kook-bot` process owns the KOOK gateway connection, parses messages, reads voice membership, sends replies, and moves users between voice channels. The website/API owns verification, eligibility, balancing/session persistence, report jobs, results, and LP.

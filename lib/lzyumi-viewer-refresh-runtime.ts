@@ -20,6 +20,15 @@ export function isLzyumiViewerRefreshEnabled(
   });
 }
 
+export function isLzyumiOwnerWorkerRefreshEnabled(
+  environment?: ViewerRefreshEnvironment,
+) {
+  return resolveBooleanFeatureFlag("lzyumi.owner-worker-refresh", {
+    ...(environment ? { environment } : {}),
+    runtime: "web",
+  });
+}
+
 export class LzyumiViewerRefreshConfigurationError extends Error {
   constructor(message: string) {
     super(message);
@@ -235,6 +244,7 @@ async function evaluateViewerRefreshRequestFromDatabase({
         MAX(COALESCE(attempted_at, requested_at)) AS latest
       FROM public.lzyumi_viewer_refresh_jobs
       WHERE target_profile_id = ${targetProfileId}
+        AND requester_profile_id <> target_profile_id
         AND COALESCE(attempted_at, requested_at) >= ${targetWindowStart}
     `),
     database.$queryRaw<WindowRow[]>(Prisma.sql`
@@ -244,12 +254,14 @@ async function evaluateViewerRefreshRequestFromDatabase({
         MAX(COALESCE(attempted_at, requested_at)) AS latest
       FROM public.lzyumi_viewer_refresh_jobs
       WHERE requester_profile_id = ${requesterProfileId}
+        AND requester_profile_id <> target_profile_id
         AND COALESCE(attempted_at, requested_at) >= ${requesterWindowStart}
     `),
     database.$queryRaw<Array<{ count: bigint }>>(Prisma.sql`
       SELECT COUNT(*)::bigint AS count
       FROM public.lzyumi_viewer_refresh_jobs
       WHERE status IN ('PENDING', 'PROCESSING')
+        AND requester_profile_id <> target_profile_id
     `),
   ]);
 

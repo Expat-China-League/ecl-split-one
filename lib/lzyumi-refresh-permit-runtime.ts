@@ -62,7 +62,12 @@ export function readLzyumiRefreshPermitPolicy(
       "Manual profile refresh is not enabled.",
     );
   }
+  return readLzyumiRefreshPermitPolicySettings(environment);
+}
 
+export function readLzyumiRefreshPermitPolicySettings(
+  environment?: PermitEnvironment,
+): LzyumiRefreshPermitPolicy {
   const resolvedEnvironment = environment ?? process.env;
 
   const policy = {
