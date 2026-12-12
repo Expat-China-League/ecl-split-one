@@ -69,6 +69,7 @@ const KOOK_BOT_TOKEN = process.env.KOOK_BOT_TOKEN;
 const WORKER_ID = process.env.REPORT_ENGINE_WORKER_ID || "ecl-report-engine";
 const POLL_MS = Number(process.env.REPORT_ENGINE_POLL_MS || 5000);
 const LZYUMI_TIMEOUT_MS = Number(process.env.REPORT_ENGINE_LZYUMI_TIMEOUT_MS || 15000);
+const LZYUMI_HISTORY_PAGE_TIMEOUT_MS = Math.max(45_000, LZYUMI_TIMEOUT_MS);
 const FETCH_MODE = clean(process.env.REPORT_ENGINE_FETCH_MODE || "browser").toLowerCase();
 const LZYUMI_MANUAL_LOGIN = process.argv.includes("--lzyumi-login-manual");
 const LZYUMI_PROFILE_DIR = clean(process.env.REPORT_ENGINE_LZYUMI_PROFILE_DIR) ||
@@ -485,13 +486,19 @@ async function lzyumiFetchBrowserOnce(url) {
   });
 }
 
+async function waitForLzyumiHistoryPage(page, timeout) {
+  const { origin, pathname } = new URL(LZYUMI_REFERER);
+  await page.waitForFunction(
+    (expected) => location.origin === expected.origin && location.pathname === expected.pathname &&
+      typeof window.findOrderSeleMe === "function" && typeof window.$ === "function",
+    { origin, pathname },
+    { timeout },
+  );
+}
+
 async function lzyumiFetchPageFlowOnce({ nickname, openId, areaId, filter = 1, allCount = LZYUMI_ALL_COUNT }) {
   const page = await getBrowserPage();
-  await page.waitForFunction(
-    () => typeof window.findOrderSeleMe === "function" && typeof window.$ === "function",
-    null,
-    { timeout: LZYUMI_TIMEOUT_MS },
-  );
+  await waitForLzyumiHistoryPage(page, LZYUMI_TIMEOUT_MS);
 
   const responsePromise = page.waitForResponse(
     (response) => response.request().method() === "GET" && response.url().includes("/lzyumi/lol/info?"),
@@ -608,12 +615,13 @@ async function firstVisibleLocator(page, selector) {
   return null;
 }
 
-async function lzyumiLoginWithExclusiveAccess() {
+async function lzyumiLoginWithExclusiveAccess({ warmHistoryPage = false } = {}) {
   if (!LZYUMI_LOGIN_ID || !LZYUMI_LOGIN_PASSWORD) {
     throw new Error("Missing REPORT_ENGINE_LZYUMI_LOGIN_ID or REPORT_ENGINE_LZYUMI_LOGIN_PASSWORD.");
   }
 
   const loginOrigin = new URL(LZYUMI_LOGIN_URL).origin;
+  let keepContext = false;
   try {
     const context = await getBrowserContext();
     const page = await context.newPage();
@@ -647,15 +655,27 @@ async function lzyumiLoginWithExclusiveAccess() {
       throw new Error("Lzyumi login did not establish an authenticated browser session.");
     }
     console.log("Lzyumi browser session authenticated.");
+    if (warmHistoryPage && new URL(LZYUMI_REFERER).origin === loginOrigin) {
+      try {
+        // The provider redirects this tab after login. Let its search page finish
+        // loading before sharing the tab with lookup requests.
+        await waitForLzyumiHistoryPage(page, LZYUMI_HISTORY_PAGE_TIMEOUT_MS);
+        browserPagePromise = Promise.resolve(page);
+        keepContext = true;
+        console.log("Lzyumi history page ready.");
+      } catch (error) {
+        recordViewerRefreshFailure("history-page-warmup", error);
+      }
+    }
   } catch {
     throw new Error("Lzyumi login did not establish an authenticated browser session.");
   } finally {
-    await resetBrowserSessionNow("login-complete");
+    if (!keepContext) await resetBrowserSessionNow("login-complete");
   }
 }
 
-async function lzyumiLogin() {
-  return browserSessionGate.runExclusive(lzyumiLoginWithExclusiveAccess);
+async function lzyumiLogin(options) {
+  return browserSessionGate.runExclusive(() => lzyumiLoginWithExclusiveAccess(options));
 }
 
 async function startConfiguredLzyumiSession() {
@@ -663,7 +683,7 @@ async function startConfiguredLzyumiSession() {
     return;
   }
   try {
-    await lzyumiLogin();
+    await lzyumiLogin({ warmHistoryPage: true });
   } catch {
     console.warn("Lzyumi browser startup login failed.");
   }
@@ -724,7 +744,7 @@ async function recoverLzyumiBrowserSession() {
     );
   }
 
-  await lzyumiLogin();
+  await lzyumiLogin({ warmHistoryPage: true });
 }
 
 async function browserTextFetch(url) {
