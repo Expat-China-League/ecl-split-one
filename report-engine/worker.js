@@ -380,7 +380,7 @@ async function debugConfiguredLzyumiTokenStatus() {
   console.log(JSON.stringify(summarizeLzyumiTokenStatus(response.data), null, 2));
 }
 
-async function getBrowserPage() {
+function getBrowserContext() {
   if (!browserContextPromise) {
     const { chromium } = require("playwright");
     const proxy = reportEngineProxy();
@@ -421,8 +421,12 @@ async function getBrowserPage() {
     });
   }
 
+  return browserContextPromise;
+}
+
+async function getBrowserPage() {
   if (!browserPagePromise) {
-    browserPagePromise = browserContextPromise.then(async (context) => {
+    browserPagePromise = getBrowserContext().then(async (context) => {
       const page = context.pages()[0] || await context.newPage();
       await page.goto(LZYUMI_REFERER, {
         waitUntil: "networkidle",
@@ -604,106 +608,65 @@ async function firstVisibleLocator(page, selector) {
   return null;
 }
 
-async function visibleControlSummary(page) {
-  return page.evaluate(() => {
-    const isVisible = (element) => {
-      const style = window.getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
-      return style && style.visibility !== "hidden" && style.display !== "none" && rect.width > 0 && rect.height > 0;
-    };
-
-    return [...document.querySelectorAll("input, button, a, [role='button'], div, span")]
-      .filter(isVisible)
-      .map((element) => ({
-        tag: element.tagName.toLowerCase(),
-        type: element.getAttribute("type") || "",
-        name: element.getAttribute("name") || "",
-        id: element.id || "",
-        value: element.getAttribute("value") || "",
-        text: (element.textContent || "").trim().slice(0, 40),
-      }))
-      .filter((item) => item.type || item.name || item.id || item.value || item.text)
-      .slice(0, 30);
-  }).catch(() => []);
-}
-
 async function lzyumiLoginWithExclusiveAccess() {
   if (!LZYUMI_LOGIN_ID || !LZYUMI_LOGIN_PASSWORD) {
     throw new Error("Missing REPORT_ENGINE_LZYUMI_LOGIN_ID or REPORT_ENGINE_LZYUMI_LOGIN_PASSWORD.");
   }
 
-  const page = await getBrowserPage();
-  await page.goto(LZYUMI_LOGIN_URL, {
-    waitUntil: "domcontentloaded",
-    timeout: LZYUMI_TIMEOUT_MS,
-  });
-  await page.waitForTimeout(1000);
+  const loginOrigin = new URL(LZYUMI_LOGIN_URL).origin;
+  try {
+    const context = await getBrowserContext();
+    const page = await context.newPage();
+    await page.goto(LZYUMI_LOGIN_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: LZYUMI_TIMEOUT_MS,
+    });
+    if (new URL(page.url()).origin !== loginOrigin) {
+      throw new Error("Lzyumi login redirected to a different origin.");
+    }
 
-  const userInput = await firstVisibleLocator(
-    page,
-    [
-      'input[name*="user" i]',
-      'input[name*="account" i]',
-      'input[name*="login" i]',
-      'input[name*="id" i]',
-      'input[type="text"]',
-      'input:not([type])',
-    ].join(", "),
-  );
-  const passwordInput = await firstVisibleLocator(page, 'input[type="password"]');
+    const userInput = page.locator('input[type="text"]:visible, input:not([type]):visible').first();
+    const passwordInput = page.locator('input[type="password"]:visible').first();
+    await userInput.fill(LZYUMI_LOGIN_ID, { timeout: LZYUMI_TIMEOUT_MS });
+    await passwordInput.fill(LZYUMI_LOGIN_PASSWORD, { timeout: LZYUMI_TIMEOUT_MS });
 
-  if (!userInput || !passwordInput) {
-    throw new Error("Could not find visible login/password inputs on Lzyumi login page.");
-  }
-
-  await userInput.fill(LZYUMI_LOGIN_ID);
-  await passwordInput.fill(LZYUMI_LOGIN_PASSWORD);
-
-  const submit = await firstVisibleLocator(
-    page,
-    [
-      'button[type="submit"]',
-      'input[type="submit"]',
-      'input[type="button"]',
-      '[role="button"]',
-      'a:has-text("??")',
-      'button:has-text("??")',
-      'div:has-text("??")',
-      `div:text-is("${LZYUMI_LOGIN_TARGET}")`,
-      `span:text-is("${LZYUMI_LOGIN_TARGET}")`,
-      `a:text-is("${LZYUMI_LOGIN_TARGET}")`,
-      'input[value*="??"]',
-      'button',
-    ].join(", "),
-  );
-
-  if (submit) {
-    await Promise.all([
-      page.waitForLoadState("networkidle", { timeout: LZYUMI_TIMEOUT_MS }).catch(() => null),
-      submit.click(),
-    ]);
-  } else {
-    console.log("Could not find a visible Lzyumi login button; trying Enter from password field.");
-    console.log(`Visible controls: ${JSON.stringify(await visibleControlSummary(page))}`);
-    await Promise.all([
-      page.waitForLoadState("networkidle", { timeout: LZYUMI_TIMEOUT_MS }).catch(() => null),
-      passwordInput.press("Enter"),
-    ]);
-  }
-  await page.waitForTimeout(2000);
-
-  const authenticated = await lzyumiBrowserSessionIsAuthenticated(page);
-
-  console.log("Lzyumi login attempted.");
-  console.log(`Browser session authenticated: ${authenticated ? "yes" : "no"}.`);
-  await resetBrowserSessionNow("login-complete");
-  if (!authenticated) {
+    // Wait for the token created by this login, including when recovering an old session.
+    await page.evaluate(() => window.localStorage.removeItem("lzyumitokenstr"));
+    const submit = page.locator('button[type="submit"]:visible, input[type="submit"]:visible, input[type="button"]:visible, button:visible').first();
+    if (await submit.count()) {
+      await submit.click({ timeout: LZYUMI_TIMEOUT_MS });
+    } else {
+      const target = page.getByText(LZYUMI_LOGIN_TARGET, { exact: true }).first();
+      if (await target.isVisible()) await target.click({ timeout: LZYUMI_TIMEOUT_MS });
+      else await passwordInput.press("Enter", { timeout: LZYUMI_TIMEOUT_MS });
+    }
+    await page.waitForFunction(() => Boolean(window.localStorage.getItem("lzyumitokenstr")), null, {
+      timeout: LZYUMI_TIMEOUT_MS,
+    });
+    if (new URL(page.url()).origin !== loginOrigin || !(await lzyumiBrowserSessionIsAuthenticated(page))) {
+      throw new Error("Lzyumi login did not establish an authenticated browser session.");
+    }
+    console.log("Lzyumi browser session authenticated.");
+  } catch {
     throw new Error("Lzyumi login did not establish an authenticated browser session.");
+  } finally {
+    await resetBrowserSessionNow("login-complete");
   }
 }
 
 async function lzyumiLogin() {
   return browserSessionGate.runExclusive(lzyumiLoginWithExclusiveAccess);
+}
+
+async function startConfiguredLzyumiSession() {
+  if (FETCH_MODE === "direct" || LZYUMI_TOKENSTR || !LZYUMI_LOGIN_ID || !LZYUMI_LOGIN_PASSWORD) {
+    return;
+  }
+  try {
+    await lzyumiLogin();
+  } catch {
+    console.warn("Lzyumi browser startup login failed.");
+  }
 }
 
 async function lzyumiBrowserSessionIsAuthenticated(page) {
@@ -1230,7 +1193,7 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
   strictIdentity = false,
   allowEmptyGames = false,
   verifiedProfile = null,
-  lookupByOpenIdOnly = false,
+  lookupOrder = "default",
   onProviderPressure = () => {},
 } = {}) {
   if (!LZYUMI_TOKENSTR && FETCH_MODE === "direct") {
@@ -1241,8 +1204,9 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
 
   const areaId = player.chinaServerId || 1;
   const savedOpenId = clean(player.openId);
-  const lookupNames = [clean(player.riotName), riotId(player)].filter(Boolean);
-  const attempts = lookupByOpenIdOnly && savedOpenId
+  const bareName = clean(player.riotName);
+  const lookupNames = [bareName, riotId(player)].filter(Boolean);
+  const attempts = savedOpenId && lookupOrder !== "default"
     ? [{ nickname: "", openId: savedOpenId }]
     : savedOpenId
     ? [
@@ -1253,6 +1217,9 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
         { nickname: "", openId: savedOpenId },
       ]
     : lookupNames.map((nickname) => ({ nickname, openId: "" }));
+  if (savedOpenId && bareName && lookupOrder === "open-id-then-name") {
+    attempts.push({ nickname: bareName, openId: "", requireResponseIdentity: true });
+  }
   const seenAttempts = new Set();
 
   for (const attempt of attempts) {
@@ -1372,7 +1339,10 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
 
     if (!hasData) continue;
 
-    const profile = responses.find((response) => response?.battleInfo?.openId) || verifiedProfile || null;
+    const responseProfile = responses.find((response) => response?.battleInfo?.openId);
+    // A lookup by name can resolve a different player. Verify the returned identity itself.
+    if (attempt.requireResponseIdentity && !responseProfile) continue;
+    const profile = responseProfile || verifiedProfile;
     const expectedRiotKey = riotIdKey(player.riotName, player.riotTag);
     const resolvedName = clean(profile?.battleInfo?.nameInfoNew);
 
@@ -1394,7 +1364,7 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
     }
 
     const openId = clean(profile?.battleInfo?.openId) || attempt.openId;
-    if (strictIdentity && !sourceMatchesExpectedIdentity({
+    if ((strictIdentity || attempt.requireResponseIdentity) && !sourceMatchesExpectedIdentity({
       player,
       profile,
       openId,
@@ -1787,7 +1757,7 @@ async function loadViewerRefreshHistory({ riotId: requestedRiotId, areaId, openI
       strictIdentity: true,
       allowEmptyGames: true,
       verifiedProfile: profile,
-      lookupByOpenIdOnly: true,
+      lookupOrder: "open-id-then-name",
     });
     if (!source) throw new LzyumiResponseError("Match history could not be verified.", null, { reason: "identity-mismatch" });
     return { code: 1, data: source.games };
@@ -1835,7 +1805,7 @@ async function findCustomGames({ riotId: requestedRiotId, areaId, targetDate, da
     strictIdentity: true,
     allowEmptyGames: true,
     verifiedProfile: profile.profile,
-    lookupByOpenIdOnly: true,
+    lookupOrder: "open-id-only",
   });
   if (!source) {
     throw new GameFinderBrokerError("The provider history could not be verified.", {
@@ -2691,6 +2661,7 @@ async function main() {
     throw new Error("REPORT_ENGINE_LZYUMI_DISCOVERY_MODE must be legacy or bounded.");
   }
 
+  void startConfiguredLzyumiSession();
   startGameFinderBrokerIfEnabled();
 
   console.log(
