@@ -1091,7 +1091,7 @@ test("owner endpoint authenticates before allowing requests and the migration bi
   assert.equal(submit.status, 401);
   assert.equal(submit.headers.get("cache-control"), "private, no-store");
   assert.match(route, /requesterUserId: account.id/);
-  assert.match(route, /request.body/);
+  assert.match(route, /await request\.text\(\)/);
   assert.match(migration, /owner_requested BOOLEAN NOT NULL DEFAULT false/);
   assert.ok(migration.includes("CHECK (owner_requested = (requester_profile_id = target_profile_id))"));
 });
