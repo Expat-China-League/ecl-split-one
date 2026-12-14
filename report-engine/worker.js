@@ -1957,6 +1957,7 @@ function serveGameFinderBrokerOnly() {
   if (!gameFinderBrokerEnabled()) {
     throw new Error("CHINA_STATS_BROKER_ENABLED must be true in broker-only mode.");
   }
+  if (DEEPWARD_RANKED_SECRET) void startConfiguredLzyumiSession();
   startProviderBrokerIfEnabled();
 }
 
