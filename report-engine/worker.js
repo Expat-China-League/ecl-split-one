@@ -52,6 +52,8 @@ const {
   createSerializedOperationQueue,
   shouldFallbackToLzyumiBrowser,
   summarizeLzyumiTokenStatus,
+  waitForLzyumiHistoryPage,
+  warmLzyumiHistoryPage,
   withLzyumiSessionRecovery,
 } = require("./lzyumi-session.cjs");
 const {
@@ -488,19 +490,9 @@ async function lzyumiFetchBrowserOnce(url) {
   });
 }
 
-async function waitForLzyumiHistoryPage(page, timeout) {
-  const { origin, pathname } = new URL(LZYUMI_REFERER);
-  await page.waitForFunction(
-    (expected) => location.origin === expected.origin && location.pathname === expected.pathname &&
-      typeof window.findOrderSeleMe === "function" && typeof window.$ === "function",
-    { origin, pathname },
-    { timeout },
-  );
-}
-
 async function lzyumiFetchPageFlowOnce({ nickname, openId, areaId, filter = 1, allCount = LZYUMI_ALL_COUNT, checkDeadline }) {
   const page = await getBrowserPage();
-  await waitForLzyumiHistoryPage(page, LZYUMI_TIMEOUT_MS);
+  await waitForLzyumiHistoryPage(page, LZYUMI_REFERER, LZYUMI_TIMEOUT_MS);
   checkDeadline?.();
 
   const responsePromise = page.waitForResponse(
@@ -660,9 +652,7 @@ async function lzyumiLoginWithExclusiveAccess({ warmHistoryPage = false } = {}) 
     console.log("Lzyumi browser session authenticated.");
     if (warmHistoryPage && new URL(LZYUMI_REFERER).origin === loginOrigin) {
       try {
-        // The provider redirects this tab after login. Let its search page finish
-        // loading before sharing the tab with lookup requests.
-        await waitForLzyumiHistoryPage(page, LZYUMI_HISTORY_PAGE_TIMEOUT_MS);
+        await warmLzyumiHistoryPage(page, LZYUMI_REFERER, LZYUMI_HISTORY_PAGE_TIMEOUT_MS);
         browserPagePromise = Promise.resolve(page);
         keepContext = true;
         console.log("Lzyumi history page ready.");
@@ -1770,7 +1760,7 @@ function recordViewerRefreshFailure(stage, error) {
   const code = String(error?.code ?? "");
   const timeout = error?.name === "TimeoutError";
   const timeoutMethod = timeout ? clean(error?.message).split(":", 1)[0] : "";
-  const timeoutStages = { "page.waitForFunction": "provider-page", "page.waitForResponse": "provider-response" };
+  const timeoutStages = { "page.goto": "provider-page", "page.waitForFunction": "provider-page", "page.waitForResponse": "provider-response" };
   console.warn(JSON.stringify({
     schemaVersion: 1,
     event: "ecl.lzyumi.viewer-refresh-failure",

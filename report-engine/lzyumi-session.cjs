@@ -25,6 +25,31 @@ function summarizeLzyumiTokenStatus(response) {
   };
 }
 
+function waitForLzyumiHistoryPage(page, url, timeout) {
+  const { origin, pathname } = new URL(url);
+  return page.waitForFunction(
+    (expected) => location.origin === expected.origin && location.pathname === expected.pathname
+      && typeof window.findOrderSeleMe === "function" && typeof window.$ === "function",
+    { origin, pathname },
+    { timeout },
+  );
+}
+
+async function warmLzyumiHistoryPage(page, url, timeout) {
+  try {
+    await waitForLzyumiHistoryPage(page, url, timeout);
+  } catch (error) {
+    if (error?.name !== "TimeoutError") throw error;
+
+    // Keep the authenticated tab and share one timeout between navigation and readiness.
+    const deadline = performance.now() + timeout;
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout });
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw error;
+    await waitForLzyumiHistoryPage(page, url, remaining);
+  }
+}
+
 function createSerializedOperationQueue() {
   let tail = Promise.resolve();
 
@@ -82,5 +107,7 @@ module.exports = {
   isLzyumiSessionError,
   shouldFallbackToLzyumiBrowser,
   summarizeLzyumiTokenStatus,
+  waitForLzyumiHistoryPage,
+  warmLzyumiHistoryPage,
   withLzyumiSessionRecovery,
 };

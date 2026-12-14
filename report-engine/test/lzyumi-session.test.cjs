@@ -10,6 +10,7 @@ const {
   isLzyumiSessionError,
   shouldFallbackToLzyumiBrowser,
   summarizeLzyumiTokenStatus,
+  warmLzyumiHistoryPage,
   withLzyumiSessionRecovery,
 } = require("../lzyumi-session.cjs");
 
@@ -121,6 +122,53 @@ test("summarizes token status without retaining account or token fields", () => 
       endTime: "2026-12-31 23:59:59",
     },
   );
+});
+
+test("uses an authenticated tab's normal redirect when the history page is ready", async () => {
+  const url = "https://provider.example/vippc.html";
+  const page = {
+    async waitForFunction(_predicate, target, options) {
+      assert.deepEqual(target, { origin: "https://provider.example", pathname: "/vippc.html" });
+      assert.equal(options.timeout, 45_000);
+    },
+    goto: assert.fail,
+  };
+  await warmLzyumiHistoryPage(page, url, 45_000);
+});
+
+test("tries the configured history URL once on the same tab after a readiness timeout", async () => {
+  const url = "https://provider.example/vippc.html";
+  const timeout = new Error("page.waitForFunction: timed out");
+  timeout.name = "TimeoutError";
+  const calls = [];
+  const page = {
+    async waitForFunction(_predicate, target, options) {
+      assert.deepEqual(target, { origin: "https://provider.example", pathname: "/vippc.html" });
+      calls.push("wait");
+      if (calls.length === 1) {
+        assert.equal(options.timeout, 45_000);
+      } else {
+        assert.ok(options.timeout > 0 && options.timeout <= 45_000);
+      }
+      throw timeout;
+    },
+    async goto(destination, options) {
+      calls.push("navigate");
+      assert.equal(destination, url);
+      assert.deepEqual(options, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    },
+  };
+  await assert.rejects(warmLzyumiHistoryPage(page, url, 45_000), timeout);
+  assert.deepEqual(calls, ["wait", "navigate", "wait"]);
+});
+
+test("does not navigate when the authenticated history tab has another failure", async () => {
+  const failure = new Error("browser tab closed");
+  const page = {
+    async waitForFunction() { throw failure; },
+    goto: assert.fail,
+  };
+  await assert.rejects(warmLzyumiHistoryPage(page, "https://provider.example/vippc.html", 45_000), failure);
 });
 
 test("refreshes once and retries a rejected Lzyumi session", async () => {
