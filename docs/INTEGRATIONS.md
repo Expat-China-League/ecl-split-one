@@ -118,6 +118,12 @@ The verified match contract exposes provider game ID, history title/time, struct
 
 Never place a token, cookie, login, signed URL, provider response containing player data, or local browser profile in a tracked file.
 
+### Temporary Deepward ranked lookup
+
+An independent `REPORT_ENGINE_DEEPWARD_RANKED_SECRET` enables `POST /deepward/ranked` on the Report Engine listener. Only the Deepward worker should hold this Bearer credential. The endpoint takes a full `riotId` and `areaId` (`1` for Ionia or `31` for Super Server). It allows two requests per minute and one concurrent request per Report Engine process. Removing the credential disables the route.
+
+The lookup reuses the configured Lzyumi session for a profile and the two ranked histories. Each request can start at most eight upstream history calls, with no new call after 45 seconds. Each returned envelope must identify the same subject and server. The official VIP client labels a public envelope with `publicInfo: "公开"`. The bridge preserves that label on its original envelope and forwards only allowlisted ranked summaries for unrestricted rows. Other response formats require explicit public indicators on the subject and each row. The route never writes ECL data or returns provider session credentials.
+
 ## KOOK
 
 ### Owner profile refresh through Report Engine

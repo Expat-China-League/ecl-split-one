@@ -1,0 +1,187 @@
+"use strict";
+
+const { createHash, timingSafeEqual } = require("node:crypto");
+const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
+
+const AREAS = new Set([1, 31]);
+const NATIVE_PUBLIC_INFO = "公开";
+const VISIBILITY_FIELDS = ["visibility", "historyVisibility", "identityVisibility"];
+const RESTRICTION_FIELDS = ["hidden", "private", "isPrivate", "isHidden", "historyHidden"];
+const PRIVACY_FIELDS = [...VISIBILITY_FIELDS, ...RESTRICTION_FIELDS];
+const RANK_FIELDS = ["type", "tier", "winPoint", "wins", "losses", "total", "rate"];
+const GAME_FIELDS = ["championId", "gameCreation", "position", "isWin", "win", "titleTime"];
+const GAME_SCOPE_FIELDS = ["queueId", "queue_id", "gameType", "gameMode"];
+const WINDOW_MS = 60_000;
+const REQUESTS_PER_WINDOW = 2;
+
+function digest(value) {
+  return createHash("sha256").update(value).digest();
+}
+
+function cleanId(value, maxLength) {
+  return typeof value === "string" && value.length <= maxLength && !/[\p{Cc}\p{Cf}]/u.test(value)
+    ? value.trim()
+    : "";
+}
+
+function riotIdKey(value) {
+  const id = cleanId(value, 160);
+  return /^[^#]+#[^#\s]+$/u.test(id) && id.split("#", 1)[0].trim()
+    ? id.normalize("NFC").toLowerCase()
+    : "";
+}
+
+function bodyInput(body) {
+  if (!riotIdKey(body?.riotId)) {
+    throw new GameFinderBrokerError("A valid full Riot ID is required.", { status: 400, code: "invalid_identity" });
+  }
+  if (!AREAS.has(body.areaId)) {
+    throw new GameFinderBrokerError("Select Ionia or Super Server.", { status: 400, code: "invalid_server" });
+  }
+  return { riotId: body.riotId.trim(), areaId: body.areaId };
+}
+
+function isScalar(value) {
+  return (typeof value === "string" && value.length <= 256)
+    || typeof value === "boolean"
+    || Number.isFinite(value);
+}
+
+function pickScalars(value, fields) {
+  return Object.fromEntries(fields.filter((key) => isScalar(value?.[key])).map((key) => [key, value[key]]));
+}
+
+function readPrivacy(value) {
+  const present = PRIVACY_FIELDS.filter((key) => value?.[key] != null);
+  if (present.some((key) => !isScalar(value[key]))) {
+    throw new GameFinderBrokerError("The provider privacy fields could not be verified.", { status: 502, code: "provider_malformed" });
+  }
+  return pickScalars(value, present);
+}
+
+function saysPublic(value) {
+  return typeof value === "string" && value.trim().toLowerCase() === "public";
+}
+
+function isRestricted(flags) {
+  return VISIBILITY_FIELDS.some((key) => flags[key] != null && !saysPublic(flags[key]))
+    || RESTRICTION_FIELDS.some((key) => flags[key] != null && ![false, 0, "0", "false"].includes(flags[key]));
+}
+
+function allowsDisclosure(flags, nativeScope = false) {
+  return !isRestricted(flags) && (nativeScope || [flags.visibility, flags.historyVisibility].some(saysPublic));
+}
+
+function allowsEnvelopeDisclosure(envelope, subject) {
+  return !isRestricted(envelope) && allowsDisclosure(subject, envelope.publicInfo === NATIVE_PUBLIC_INFO);
+}
+
+function projectGame(game, queueId, nativeScope) {
+  const gameId = Number.isSafeInteger(game?.gameId) ? String(game.gameId) : cleanId(game?.gameId, 256);
+  if (!gameId) {
+    throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
+  }
+  const rawQueue = game?.queueId ?? game?.queue_id;
+  if ((rawQueue != null && Number(rawQueue) !== queueId)
+      || (game.gameType != null && game.gameType !== "MATCHED_GAME")
+      || (game.gameMode != null && game.gameMode !== "CLASSIC")
+      || (game.publicInfo != null && game.publicInfo !== NATIVE_PUBLIC_INFO)) return [];
+
+  const flags = readPrivacy(game);
+  const scope = pickScalars(game, GAME_SCOPE_FIELDS);
+  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? pickScalars(game, GAME_FIELDS) : {}) }];
+}
+
+function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAllowsDisclosure = true) {
+  const subject = result?.battleInfo;
+  const returnedId = cleanId(subject?.openId, 256);
+  const returnedArea = Number(subject?.areaId ?? subject?.area ?? subject?.translateAreaId);
+  if (String(result?.code) !== "1" || riotIdKey(subject?.nameInfoNew) !== riotIdKey(riotId)
+      || !returnedId || (openId && returnedId !== openId) || returnedArea !== areaId) {
+    throw new GameFinderBrokerError("The provider did not verify the requested player.", { status: 409, code: "identity_mismatch" });
+  }
+  if (queueId && !Array.isArray(result.data)) {
+    throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
+  }
+  if ((Object.hasOwn(result, "publicInfo") && result.publicInfo !== NATIVE_PUBLIC_INFO)
+      || (subject.publicInfo != null && subject.publicInfo !== NATIVE_PUBLIC_INFO)) {
+    throw new GameFinderBrokerError("The provider has not confirmed public visibility.", { status: 502, code: "provider_visibility" });
+  }
+
+  const nativeScope = result.publicInfo === NATIVE_PUBLIC_INFO;
+  const envelopeFlags = { ...readPrivacy(result), ...(nativeScope ? { publicInfo: NATIVE_PUBLIC_INFO } : {}) };
+  const subjectFlags = readPrivacy(subject);
+  const canDisclose = profileAllowsDisclosure && allowsEnvelopeDisclosure(envelopeFlags, subjectFlags);
+  const rankRows = canDisclose && !queueId && Array.isArray(subject.mapOneInfoList)
+    ? subject.mapOneInfoList.slice(0, 8).map((rank) => pickScalars(rank, RANK_FIELDS))
+    : [];
+  const history = canDisclose && queueId
+    ? result.data.slice(0, 20).flatMap((game) => projectGame(game, queueId, nativeScope))
+    : [];
+
+  return {
+    code: 1,
+    ...envelopeFlags,
+    battleInfo: {
+      nameInfoNew: subject.nameInfoNew.trim(),
+      openId: returnedId,
+      areaId: returnedArea,
+      ...subjectFlags,
+      ...(canDisclose && !queueId ? pickScalars(subject, ["level"]) : {}),
+      ...(!queueId ? { mapOneInfoList: rankRows } : {}),
+    },
+    data: history,
+  };
+}
+
+function projectRanked(result, query) {
+  const profile = projectEnvelope(result?.profile, query);
+  const identity = { ...query, openId: profile.battleInfo.openId };
+  const profileAllowsDisclosure = allowsEnvelopeDisclosure(profile, profile.battleInfo);
+  return {
+    profile,
+    histories: {
+      SOLO_DUO: projectEnvelope(result?.histories?.SOLO_DUO, identity, 420, profileAllowsDisclosure),
+      FLEX: projectEnvelope(result?.histories?.FLEX, identity, 440, profileAllowsDisclosure),
+    },
+  };
+}
+
+function createDeepwardRankedLookup({ secret, lookupRanked, now = Date.now }) {
+  if (!secret || typeof lookupRanked !== "function") throw new TypeError("Deepward ranked lookup requires a secret and provider adapter.");
+  const expectedDigest = digest(secret);
+  let windowStart = 0;
+  let windowRequests = 0;
+  let inFlight = false;
+
+  return async function searchDeepwardRanked({ authorization, readBody }) {
+    const token = typeof authorization === "string" ? /^Bearer ([^\s]+)$/i.exec(authorization)?.[1] : undefined;
+    if (!token || !timingSafeEqual(expectedDigest, digest(token))) {
+      throw new GameFinderBrokerError("Unauthorized.", { status: 401, code: "unauthorized" });
+    }
+    const query = bodyInput(await readBody());
+    const time = now();
+    if (time - windowStart >= WINDOW_MS) {
+      windowStart = time;
+      windowRequests = 0;
+    }
+    if (inFlight || windowRequests >= REQUESTS_PER_WINDOW) {
+      throw new GameFinderBrokerError("Too many requests.", {
+        status: 429, code: "rate_limited",
+        retryAfterSeconds: windowRequests >= REQUESTS_PER_WINDOW ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
+      });
+    }
+    windowRequests += 1;
+    inFlight = true;
+    try {
+      return projectRanked(await lookupRanked(query), query);
+    } catch (error) {
+      if (error instanceof GameFinderBrokerError) throw error;
+      throw new GameFinderBrokerError("The ranked lookup is temporarily unavailable.", { status: 502, code: "provider_unavailable" });
+    } finally {
+      inFlight = false;
+    }
+  };
+}
+
+module.exports = { createDeepwardRankedLookup };

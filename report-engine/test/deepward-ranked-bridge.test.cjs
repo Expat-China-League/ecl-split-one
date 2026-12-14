@@ -1,0 +1,338 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const http = require("node:http");
+const path = require("node:path");
+const test = require("node:test");
+const { createDeepwardRankedLookup } = require("../deepward-ranked-bridge.cjs");
+const { createGameFinderBrokerRequestHandler } = require("../game-finder-broker-server.cjs");
+
+const secret = "synthetic-deepward-secret";
+const subject = { riotId: "Synthetic Player#Ionia", areaId: 1 };
+const openId = "verified-test-subject";
+const authorization = `Bearer ${secret}`;
+
+function rankedResponse({ riotId, areaId }) {
+  const battleInfo = { nameInfoNew: riotId, areaId, openId, historyVisibility: "public", internalField: "redact" };
+  return {
+    profile: {
+      code: 1,
+      battleInfo: {
+        ...battleInfo, level: 87,
+        mapOneInfoList: [{ type: "solo", tier: "Diamond", winPoint: 22, internalField: "redact" }],
+      },
+      data: [{ gameId: "unfiltered-game" }],
+      otherData: "redact",
+    },
+    histories: {
+      SOLO_DUO: {
+        code: 1, battleInfo,
+        data: [
+          { gameId: "solo-1", queueId: 420, visibility: "public", championId: 103, gameCreation: 1741401131000, position: "MID", details: [{ name: "redact" }] },
+          { gameId: "private-game", queueId: 420, visibility: "private", championId: 1, gameCreation: 1741401131000 },
+          { gameId: "unknown-game", queueId: 420, championId: 2 },
+          { gameId: "custom-game", gameType: "CUSTOM_GAME", visibility: "public" },
+          { gameId: "wrong-queue", queueId: 440, visibility: "public" },
+        ],
+      },
+      FLEX: {
+        code: 1, battleInfo,
+        data: [{ gameId: "flex-1", queue_id: 440, visibility: "public", championId: "103", isWin: 1 }],
+      },
+    },
+  };
+}
+
+function nativeRankedResponse(query) {
+  const result = rankedResponse(query);
+  for (const envelope of [result.profile, ...Object.values(result.histories)]) {
+    envelope.publicInfo = "公开";
+    envelope.battleInfo = { ...envelope.battleInfo };
+    delete envelope.battleInfo.historyVisibility;
+  }
+  return result;
+}
+
+function request(body = subject, auth = authorization) {
+  return { authorization: auth, readBody: async () => body };
+}
+
+test("returns only independently verified ranked fields and provider-supplied visibility", async () => {
+  const search = createDeepwardRankedLookup({ secret, lookupRanked: rankedResponse });
+  const result = await search(request());
+  assert.equal(result.profile.battleInfo.openId, openId);
+  assert.equal(result.profile.battleInfo.level, 87);
+  assert.equal(result.profile.battleInfo.historyVisibility, "public");
+  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, [{ type: "solo", tier: "Diamond", winPoint: 22 }]);
+  assert.deepEqual(result.profile.data, []);
+  assert.deepEqual(result.histories.SOLO_DUO.data, [
+    { gameId: "solo-1", queueId: 420, visibility: "public", championId: 103, gameCreation: 1741401131000, position: "MID" },
+    { gameId: "private-game", queueId: 420, visibility: "private" },
+    { gameId: "unknown-game", queueId: 420 },
+  ]);
+  assert.deepEqual(result.histories.FLEX.data, [
+    { gameId: "flex-1", queue_id: 440, visibility: "public", championId: "103", isWin: 1 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /redact/);
+});
+
+test("withholds unverified profile and history data and retains explicit privacy flags", async () => {
+  const search = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = rankedResponse(query);
+      delete payload.profile.battleInfo.historyVisibility;
+      payload.histories.FLEX.isHidden = true;
+      return payload;
+    },
+  });
+  const result = await search(request());
+  assert.equal(result.profile.battleInfo.historyVisibility, undefined);
+  assert.equal(result.profile.battleInfo.level, undefined);
+  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, []);
+  assert.equal(result.histories.FLEX.isHidden, true);
+  assert.deepEqual(result.histories.SOLO_DUO.data, []);
+  assert.deepEqual(result.histories.FLEX.data, []);
+});
+
+test("keeps the native public label on each independently verified envelope", async () => {
+  const search = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = nativeRankedResponse(query);
+      delete payload.histories.SOLO_DUO.data[0].visibility;
+      delete payload.histories.FLEX.data[0].visibility;
+      payload.histories.SOLO_DUO.data.push(
+        { gameId: "row-with-native-restriction", publicInfo: "不公开", championId: 9 },
+        { gameId: "row-with-native-public-label", publicInfo: "公开", championId: 10 },
+        { gameId: "row-with-hidden-flag", hidden: true, championId: 11 },
+        { gameId: "row-with-unknown-flag", visibility: "unknown", championId: 12 },
+      );
+      return payload;
+    },
+  });
+  const result = await search(request());
+  assert.equal(result.profile.publicInfo, "公开");
+  assert.equal(result.profile.battleInfo.publicInfo, undefined);
+  assert.equal(result.profile.battleInfo.historyVisibility, undefined);
+  assert.equal(result.profile.battleInfo.level, 87);
+  assert.equal(result.histories.SOLO_DUO.publicInfo, "公开");
+  assert.equal(result.histories.FLEX.publicInfo, "公开");
+  assert.deepEqual(result.histories.SOLO_DUO.data, [
+    { gameId: "solo-1", queueId: 420, championId: 103, gameCreation: 1741401131000, position: "MID" },
+    { gameId: "private-game", queueId: 420, visibility: "private" },
+    { gameId: "unknown-game", queueId: 420, championId: 2 },
+    { gameId: "row-with-native-public-label", championId: 10 },
+    { gameId: "row-with-hidden-flag", hidden: true },
+    { gameId: "row-with-unknown-flag", visibility: "unknown" },
+  ]);
+  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "flex-1", queue_id: 440, championId: "103", isWin: 1 }]);
+  assert.doesNotMatch(JSON.stringify(result), /redact|row-with-native-restriction/);
+});
+
+test("a native public envelope never overrides an explicit restriction", async () => {
+  const search = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = nativeRankedResponse(query);
+      payload.profile.battleInfo.visibility = "private";
+      payload.histories.FLEX.historyVisibility = "unknown";
+      return payload;
+    },
+  });
+  const result = await search(request());
+  assert.equal(result.profile.publicInfo, "公开");
+  assert.equal(result.profile.battleInfo.visibility, "private");
+  assert.equal(result.profile.battleInfo.level, undefined);
+  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, []);
+  assert.equal(result.histories.FLEX.historyVisibility, "unknown");
+  assert.deepEqual(result.histories.FLEX.data, []);
+  assert.deepEqual(result.histories.SOLO_DUO.data, []);
+});
+
+test("other native labels fail closed and a legacy row cannot declare the envelope public", async () => {
+  for (const label of [null, true, "public", " 公开", "公开 ", "不公开"]) {
+    const search = createDeepwardRankedLookup({
+      secret,
+      lookupRanked(query) {
+        const payload = rankedResponse(query);
+        payload.histories.FLEX.publicInfo = label;
+        return payload;
+      },
+    });
+    await assert.rejects(search(request()), { code: "provider_visibility" });
+  }
+  const legacy = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = rankedResponse(query);
+      payload.histories.FLEX.data = [{ gameId: "row-from-legacy", publicInfo: "公开", championId: 9 }];
+      return payload;
+    },
+  });
+  const result = await legacy(request());
+  assert.equal(result.histories.FLEX.publicInfo, undefined);
+  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "row-from-legacy" }]);
+});
+
+test("a wrong or missing identity in either queue fails the whole verified response", async () => {
+  for (const badIdentity of [{ openId: "different" }, { areaId: 31 }, { nameInfoNew: "Different#Ionia" }, { nameInfoNew: undefined }]) {
+    const search = createDeepwardRankedLookup({
+      secret,
+      lookupRanked(query) {
+        const payload = rankedResponse(query);
+        payload.histories.FLEX.battleInfo = { ...payload.histories.FLEX.battleInfo, ...badIdentity };
+        return payload;
+      },
+    });
+    await assert.rejects(search(request()), { code: "identity_mismatch" });
+  }
+});
+
+test("malformed queues do not become empty histories", async () => {
+  for (const invalid of [undefined, { gameId: "not-an-array" }, [{ visibility: "public" }]]) {
+    const search = createDeepwardRankedLookup({
+      secret,
+      lookupRanked(query) {
+        const payload = rankedResponse(query);
+        payload.histories.FLEX.data = invalid;
+        return payload;
+      },
+    });
+    await assert.rejects(search(request()), { code: "provider_malformed" });
+  }
+});
+
+test("requires its own bearer before reading requests, and bounds provider work", async () => {
+  let time = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  const search = createDeepwardRankedLookup({
+    secret,
+    now: () => time,
+    async lookupRanked(query) { calls += 1; await gate; return rankedResponse(query); },
+  });
+  await assert.rejects(search({ authorization: secret, readBody: assert.fail }), { code: "unauthorized" });
+  await assert.rejects(search({ authorization: "Bearer synthetic-game-finder-secret", readBody: assert.fail }), { code: "unauthorized" });
+  await assert.rejects(search(request({ riotId: "NoTag", areaId: 1 })), { code: "invalid_identity" });
+  await assert.rejects(search(request({ ...subject, areaId: 4 })), { code: "invalid_server" });
+  const first = search(request());
+  await assert.rejects(search(request()), { code: "rate_limited", retryAfterSeconds: 5 });
+  assert.equal(calls, 1);
+  release();
+  await first;
+  await search(request({ ...subject, areaId: 31 }));
+  await assert.rejects(search(request()), { code: "rate_limited", retryAfterSeconds: 60 });
+  time += 60_000;
+  await search(request());
+  assert.equal(calls, 3);
+});
+
+test("the shared listener serves the new route only when enabled", async (t) => {
+  const searchDeepwardRanked = createDeepwardRankedLookup({ secret, lookupRanked: rankedResponse });
+  const finder = { secret: "synthetic-game-finder-secret", findCustomGames: assert.fail };
+  const enabled = createGameFinderBrokerRequestHandler({ searchDeepwardRanked });
+  const disabled = createGameFinderBrokerRequestHandler(finder);
+  let handler = disabled;
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const body = JSON.stringify(subject);
+  const headers = { authorization, "content-type": "application/json" };
+  const post = { method: "POST", headers, body };
+  assert.equal((await fetch(`${origin}/deepward/ranked`, post)).status, 404);
+  handler = enabled;
+  assert.equal((await fetch(`${origin}/game-finder/search`, post)).status, 503);
+  assert.equal((await fetch(`${origin}/deepward/ranked`)).status, 405);
+  assert.equal((await fetch(`${origin}/deepward/ranked`, { ...post, headers: {}, body: "bad value" })).status, 401);
+  const response = await fetch(`${origin}/deepward/ranked`, post);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store, max-age=0");
+  assert.equal((await response.json()).profile.battleInfo.openId, openId);
+});
+
+test("the Report Engine route verifies each queue and caps all upstream attempts", async (t) => {
+  const attempts = [];
+  let failFlex = false;
+  let eclWrites = 0;
+  const provider = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    let payload = { job: null };
+    if (url.pathname === "/lzyumi/lol/info") {
+      const filter = Number(url.searchParams.get("filter"));
+      const nickname = url.searchParams.get("nickname").replaceAll("*~*~*", "#");
+      const requestedOpenId = url.searchParams.get("openId");
+      attempts.push({ filter, nickname, requestedOpenId });
+      const ranked = rankedResponse(subject);
+      const exact = { 1: ranked.profile, 2: ranked.histories.SOLO_DUO, 3: ranked.histories.FLEX }[filter];
+      if (nickname === subject.riotId) payload = failFlex && filter === 3 ? { code: 7 } : exact;
+      else if (requestedOpenId) payload = { ...exact, battleInfo: { openId, areaId: subject.areaId } };
+      else payload = { code: 2 };
+    } else if (req.method === "POST") {
+      eclWrites += 1;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise((resolve, reject) => provider.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const providerBase = `http://127.0.0.1:${provider.address().port}`;
+  t.after(() => new Promise((resolve) => provider.close(resolve)));
+
+  const port = http.createServer();
+  await new Promise((resolve, reject) => port.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const bridgePort = port.address().port;
+  await new Promise((resolve) => port.close(resolve));
+  const child = spawn(process.execPath, ["worker.js"], {
+    cwd: path.resolve(__dirname, ".."),
+    env: {
+      ...process.env,
+      ECL_FEATURE_FLAG_PROVIDER: "environment",
+      ECL_SITE_URL: providerBase,
+      ECL_REPORT_ENGINE_SECRET: "synthetic-job-secret",
+      CHINA_STATS_BROKER_ENABLED: "false",
+      LZYUMI_VIEWER_REFRESH_ENABLED: "false",
+      LZYUMI_OWNER_WORKER_REFRESH_ENABLED: "false",
+      REPORT_ENGINE_DEEPWARD_RANKED_SECRET: secret,
+      REPORT_ENGINE_MATCH_SOURCE: "lzyumi",
+      REPORT_ENGINE_LZYUMI_BASE: `${providerBase}/lzyumi/lol`,
+      REPORT_ENGINE_LZYUMI_TOKENSTR: "synthetic-provider-credential",
+      REPORT_ENGINE_FETCH_MODE: "direct",
+      REPORT_ENGINE_LZYUMI_CODE_7_BACKOFF_MS: "1",
+      REPORT_ENGINE_LZYUMI_CODE_7_RETRIES: "2",
+      PORT: String(bridgePort),
+      NO_PROXY: "127.0.0.1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stopped = new Promise((resolve) => child.once("close", resolve));
+  t.after(async () => { child.kill(); await stopped; });
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("Report Engine test listener did not start.")), 5_000);
+    child.once("exit", () => { clearTimeout(timeout); reject(new Error("Report Engine test process exited.")); });
+    child.stdout.on("data", (chunk) => {
+      if (String(chunk).includes("broker listening on port")) { clearTimeout(timeout); resolve(); }
+    });
+  });
+  const bridgeUrl = `http://127.0.0.1:${bridgePort}/deepward/ranked`;
+  const options = { method: "POST", headers: { authorization }, body: JSON.stringify(subject) };
+  const response = await fetch(bridgeUrl, options);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.histories.SOLO_DUO.data[0].gameId, "solo-1");
+  assert.equal(result.histories.FLEX.data[0].gameId, "flex-1");
+  assert.deepEqual(attempts.map(({ filter }) => filter), [1, 1, 2, 2, 2, 3, 3, 3]);
+  assert.equal(attempts[2].requestedOpenId, openId);
+  assert.equal(attempts[4].nickname, subject.riotId);
+  assert.equal(eclWrites, 0);
+
+  attempts.length = 0;
+  failFlex = true;
+  const failed = await fetch(bridgeUrl, options);
+  assert.equal(failed.status, 502);
+  assert.equal((await failed.json()).code, "provider_unavailable");
+  assert.equal(attempts.length, 8);
+  assert.equal(eclWrites, 0);
+});
