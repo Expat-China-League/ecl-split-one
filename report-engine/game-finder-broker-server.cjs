@@ -43,15 +43,27 @@ function writeJson(response, status, body, retryAfterSeconds = 0) {
   response.end(payload);
 }
 
-function createGameFinderBrokerRequestHandler({ isEnabled = () => true, ...options }) {
-  const searchCustomGames = createGameFinderBroker(options);
+function createGameFinderBrokerRequestHandler({ isEnabled = () => true, searchDeepwardRanked, ...options }) {
+  const searchCustomGames = options.secret || !searchDeepwardRanked ? createGameFinderBroker(options) : null;
   return async function gameFinderBrokerRequestHandler(request, response) {
     try {
+      if (request.url === "/deepward/ranked" && searchDeepwardRanked) {
+        if (request.method !== "POST") {
+          writeJson(response, 405, { code: "method_not_allowed", message: "Method not allowed." });
+          return;
+        }
+        const result = await searchDeepwardRanked({
+          authorization: request.headers.authorization,
+          readBody: () => readJsonBody(request),
+        });
+        writeJson(response, 200, result);
+        return;
+      }
       if (request.url !== "/game-finder/search") {
         writeJson(response, 404, { code: "not_found", message: "Not found." });
         return;
       }
-      if (!isEnabled()) {
+      if (!searchCustomGames || !isEnabled()) {
         writeJson(response, 503, {
           code: "broker_disabled",
           message: "The Game Finder broker is disabled.",
