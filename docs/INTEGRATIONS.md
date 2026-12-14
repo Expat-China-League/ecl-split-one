@@ -124,6 +124,14 @@ An independent `REPORT_ENGINE_DEEPWARD_RANKED_SECRET` enables `POST /deepward/ra
 
 The lookup reuses the configured Lzyumi session for a profile and the two ranked histories. Each request can start at most eight upstream history calls, with no new call after 45 seconds. Each returned envelope must identify the same subject and server. The official VIP client labels a public envelope with `publicInfo: "公开"`. The bridge preserves that label on its original envelope and forwards only allowlisted ranked summaries for unrestricted rows. Other response formats require explicit public indicators on the subject and each row. The route never writes ECL data or returns provider session credentials.
 
+### Temporary Deepward ranked match detail
+
+The ranked match detail route, `POST /deepward/ranked-detail`, is disabled without `REPORT_ENGINE_DEEPWARD_DETAIL_SECRET`. Set it only for an approved Deepward worker. Use a different credential from the ranked history and Game Finder routes. The worker sends the full Riot ID, server, provider player and game IDs, ranked queue, and the requested mode. It must select a match already tied to that player in verified ranked history.
+
+`preview` returns only the searched player's combat score, final build, and role, plus the recorded time and duration. `full` returns two teams with public stats. Other Riot IDs are included only where the provider explicitly marks their identity as public. The broker replaces foreign provider IDs with opaque per-match values. It publishes data only when a detail response verifies the player, match, ranked queue, server and public visibility. An explicit verified privacy restriction produces a withholding result.
+
+Ranked lookups and match details share two requests per minute and a single active request, with at most one detail request per minute. Each detail lookup can start at most two upstream calls and stops starting any new call after 45 seconds. The route reuses the existing Report Engine detail adapter and never writes ECL data.
+
 ## KOOK
 
 ### Owner profile refresh through Report Engine

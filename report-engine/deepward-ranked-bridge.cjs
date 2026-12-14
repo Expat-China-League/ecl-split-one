@@ -147,41 +147,63 @@ function projectRanked(result, query) {
   };
 }
 
-function createDeepwardRankedLookup({ secret, lookupRanked, now = Date.now }) {
-  if (!secret || typeof lookupRanked !== "function") throw new TypeError("Deepward ranked lookup requires a secret and provider adapter.");
-  const expectedDigest = digest(secret);
-  let windowStart = 0;
+function createDeepwardRequestGate(now = Date.now) {
+  let windowStart = null;
   let windowRequests = 0;
+  let windowDetails = 0;
   let inFlight = false;
 
-  return async function searchDeepwardRanked({ authorization, readBody }) {
-    const token = typeof authorization === "string" ? /^Bearer ([^\s]+)$/i.exec(authorization)?.[1] : undefined;
-    if (!token || !timingSafeEqual(expectedDigest, digest(token))) {
-      throw new GameFinderBrokerError("Unauthorized.", { status: 401, code: "unauthorized" });
-    }
-    const query = bodyInput(await readBody());
+  return async function runDeepwardRequest(kind, operation) {
     const time = now();
-    if (time - windowStart >= WINDOW_MS) {
+    if (windowStart === null || time - windowStart >= WINDOW_MS) {
       windowStart = time;
       windowRequests = 0;
+      windowDetails = 0;
     }
-    if (inFlight || windowRequests >= REQUESTS_PER_WINDOW) {
+    const exhausted = windowRequests >= REQUESTS_PER_WINDOW || (kind === "detail" && windowDetails >= 1);
+    if (inFlight || exhausted) {
       throw new GameFinderBrokerError("Too many requests.", {
-        status: 429, code: "rate_limited",
-        retryAfterSeconds: windowRequests >= REQUESTS_PER_WINDOW ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
+        status: 429,
+        code: "rate_limited",
+        retryAfterSeconds: exhausted ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
       });
     }
     windowRequests += 1;
+    if (kind === "detail") windowDetails += 1;
     inFlight = true;
     try {
-      return projectRanked(await lookupRanked(query), query);
-    } catch (error) {
-      if (error instanceof GameFinderBrokerError) throw error;
-      throw new GameFinderBrokerError("The ranked lookup is temporarily unavailable.", { status: 502, code: "provider_unavailable" });
+      return await operation();
     } finally {
       inFlight = false;
     }
   };
 }
 
-module.exports = { createDeepwardRankedLookup };
+function deepwardAuthorization(secret) {
+  const expectedDigest = digest(secret);
+  return function requireAuthorization(authorization) {
+    const token = typeof authorization === "string" ? /^Bearer ([^\s]+)$/i.exec(authorization)?.[1] : undefined;
+    if (!token || !timingSafeEqual(expectedDigest, digest(token))) {
+      throw new GameFinderBrokerError("Unauthorized.", { status: 401, code: "unauthorized" });
+    }
+  };
+}
+
+function createDeepwardRankedLookup({ secret, lookupRanked, now = Date.now, run = createDeepwardRequestGate(now) }) {
+  if (!secret || typeof lookupRanked !== "function") throw new TypeError("Deepward ranked lookup requires a secret and provider adapter.");
+  const requireAuthorization = deepwardAuthorization(secret);
+  return async function searchDeepwardRanked({ authorization, readBody }) {
+    requireAuthorization(authorization);
+    const query = bodyInput(await readBody());
+    return run("ranked", async () => {
+      try {
+        return projectRanked(await lookupRanked(query), query);
+      } catch (error) {
+        if (error instanceof GameFinderBrokerError) throw error;
+        throw new GameFinderBrokerError("The ranked lookup is temporarily unavailable.", { status: 502, code: "provider_unavailable" });
+      }
+    });
+  };
+}
+
+module.exports = { createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization };

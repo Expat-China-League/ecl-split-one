@@ -20,7 +20,8 @@ const {
 } = require("./lzyumi-client.cjs");
 const { startGameFinderBrokerServer } = require("./game-finder-broker-server.cjs");
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
-const { createDeepwardRankedLookup } = require("./deepward-ranked-bridge.cjs");
+const { createDeepwardRankedLookup, createDeepwardRequestGate } = require("./deepward-ranked-bridge.cjs");
+const { createDeepwardRankedDetail, explicitlyPrivate } = require("./deepward-ranked-detail.cjs");
 const { processViewerRefreshJob } = require("./viewer-refresh-worker.cjs");
 const {
   mapWithConcurrency,
@@ -128,6 +129,7 @@ const LZYUMI_PRESSURE_COOLDOWN_MS = Number(process.env.REPORT_ENGINE_LZYUMI_PRES
 const CHINA_STATS_BROKER_SECRET = clean(process.env.CHINA_STATS_BROKER_SECRET);
 const CHINA_STATS_BROKER_PORT = Number(process.env.PORT || process.env.CHINA_STATS_BROKER_PORT || 3000);
 const DEEPWARD_RANKED_SECRET = clean(process.env.REPORT_ENGINE_DEEPWARD_RANKED_SECRET);
+const DEEPWARD_DETAIL_SECRET = clean(process.env.REPORT_ENGINE_DEEPWARD_DETAIL_SECRET);
 const REPORT_CANDIDATE_LIMIT = Number(process.env.REPORT_ENGINE_CANDIDATE_LIMIT || 24);
 const REQUIRED_MATCHES = Number(process.env.REPORT_ENGINE_REQUIRED_MATCHES || 8);
 const REPORT_GAME_EARLY_GRACE_MS = Number(process.env.REPORT_ENGINE_EARLY_GRACE_MINUTES || 10) * 60 * 1000;
@@ -1640,6 +1642,7 @@ function cliValue(name, fallback = "") {
 async function fetchDetailForSource(source, game, {
   beforeLzyumiRequest = () => {},
   onProviderPressure = () => {},
+  validateDetail = assertLzyumiDetailResponse,
 } = {}) {
   if (source?.source === "wegame") {
     return wegameGetBattleDetail({
@@ -1657,7 +1660,7 @@ async function fetchDetailForSource(source, game, {
   const fetchBrowserDetail = () => withLzyumiSessionRecovery({
     operation: async () => {
       beforeLzyumiRequest();
-      return assertLzyumiDetailResponse(await lzyumiDetailPageFlow(detailInput));
+      return validateDetail(await lzyumiDetailPageFlow(detailInput));
     },
     recoverSession: recoverLzyumiBrowserSession,
     onRetry: () => console.warn(
@@ -1677,7 +1680,7 @@ async function fetchDetailForSource(source, game, {
   try {
     beforeLzyumiRequest();
     const detail = await lzyumiFetch(lzyumiDetailUrl(detailInput));
-    return assertLzyumiDetailResponse(detail);
+    return validateDetail(detail);
   } catch (error) {
     if (FETCH_MODE === "direct" || !shouldFallbackToLzyumiBrowser(error)) throw error;
     onProviderPressure(error);
@@ -1876,6 +1879,24 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }) {
   return { profile: verified.profile, histories };
 }
 
+async function lookupDeepwardRankedDetail({ openId, gameId, areaId }) {
+  const deadline = performance.now() + 45_000;
+  let remaining = 2;
+  return fetchDetailForSource({ openId, areaId }, { gameId }, {
+    beforeLzyumiRequest() {
+      if (performance.now() >= deadline || remaining === 0) {
+        throw new GameFinderBrokerError("The ranked match request expired.", { status: 504, code: "provider_timeout" });
+      }
+      remaining -= 1;
+    },
+    validateDetail(raw) {
+      // The projection independently checks the exact game and subject before accepting a privacy result.
+      if (String(raw?.code) === "1" && [raw, raw?.data].some(explicitlyPrivate)) return raw;
+      return assertLzyumiDetailResponse(raw);
+    },
+  });
+}
+
 async function findCustomGames({ riotId: requestedRiotId, areaId, targetDate, dayWindow }) {
   const profile = await lookupVerifiedProviderProfile({ riotId: requestedRiotId, areaId });
   const player = providerLookupPlayer(profile.resolvedRiotId, areaId, profile.openId);
@@ -1919,17 +1940,19 @@ async function findCustomGames({ riotId: requestedRiotId, areaId, targetDate, da
 
 function startProviderBrokerIfEnabled() {
   const gameFinderEnabled = gameFinderBrokerEnabled();
-  if (!gameFinderEnabled && !DEEPWARD_RANKED_SECRET) return null;
+  if (!gameFinderEnabled && !DEEPWARD_RANKED_SECRET && !DEEPWARD_DETAIL_SECRET) return null;
   if (gameFinderBrokerServer) return gameFinderBrokerServer;
   if (gameFinderEnabled && !CHINA_STATS_BROKER_SECRET) {
     throw new Error("CHINA_STATS_BROKER_SECRET is required when the Game Finder broker is enabled.");
   }
-  if (DEEPWARD_RANKED_SECRET && DEEPWARD_RANKED_SECRET === CHINA_STATS_BROKER_SECRET) {
-    throw new Error("The Deepward ranked secret must differ from the Game Finder secret.");
+  const secrets = [DEEPWARD_RANKED_SECRET, DEEPWARD_DETAIL_SECRET, CHINA_STATS_BROKER_SECRET].filter(Boolean);
+  if (new Set(secrets).size !== secrets.length) {
+    throw new Error("The Deepward ranked, ranked detail, and Game Finder routes require distinct credentials.");
   }
   if (!Number.isInteger(CHINA_STATS_BROKER_PORT) || CHINA_STATS_BROKER_PORT < 1 || CHINA_STATS_BROKER_PORT > 65_535) {
     throw new Error("Game Finder broker port is invalid.");
   }
+  const runDeepwardRequest = createDeepwardRequestGate();
   gameFinderBrokerServer = startGameFinderBrokerServer({
     port: CHINA_STATS_BROKER_PORT,
     secret: CHINA_STATS_BROKER_SECRET,
@@ -1938,6 +1961,12 @@ function startProviderBrokerIfEnabled() {
     searchDeepwardRanked: DEEPWARD_RANKED_SECRET ? createDeepwardRankedLookup({
       secret: DEEPWARD_RANKED_SECRET,
       lookupRanked: lookupDeepwardRanked,
+      run: runDeepwardRequest,
+    }) : undefined,
+    searchDeepwardDetail: DEEPWARD_DETAIL_SECRET ? createDeepwardRankedDetail({
+      secret: DEEPWARD_DETAIL_SECRET,
+      lookupDetail: lookupDeepwardRankedDetail,
+      run: runDeepwardRequest,
     }) : undefined,
   });
   return gameFinderBrokerServer;
@@ -1947,7 +1976,7 @@ function serveGameFinderBrokerOnly() {
   if (!gameFinderBrokerEnabled()) {
     throw new Error("CHINA_STATS_BROKER_ENABLED must be true in broker-only mode.");
   }
-  if (DEEPWARD_RANKED_SECRET) void startConfiguredLzyumiSession();
+  if (DEEPWARD_RANKED_SECRET || DEEPWARD_DETAIL_SECRET) void startConfiguredLzyumiSession();
   startProviderBrokerIfEnabled();
 }
 
