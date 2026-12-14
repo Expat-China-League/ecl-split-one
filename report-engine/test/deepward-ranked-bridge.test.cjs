@@ -44,6 +44,16 @@ function rankedResponse({ riotId, areaId }) {
   };
 }
 
+function nativeRankedResponse(query) {
+  const result = rankedResponse(query);
+  for (const envelope of [result.profile, ...Object.values(result.histories)]) {
+    envelope.publicInfo = "公开";
+    envelope.battleInfo = { ...envelope.battleInfo };
+    delete envelope.battleInfo.historyVisibility;
+  }
+  return result;
+}
+
 function request(body = subject, auth = authorization) {
   return { authorization: auth, readBody: async () => body };
 }
@@ -84,6 +94,86 @@ test("withholds unverified profile and history data and retains explicit privacy
   assert.equal(result.histories.FLEX.isHidden, true);
   assert.deepEqual(result.histories.SOLO_DUO.data, []);
   assert.deepEqual(result.histories.FLEX.data, []);
+});
+
+test("keeps the native public label on each independently verified envelope", async () => {
+  const search = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = nativeRankedResponse(query);
+      delete payload.histories.SOLO_DUO.data[0].visibility;
+      delete payload.histories.FLEX.data[0].visibility;
+      payload.histories.SOLO_DUO.data.push(
+        { gameId: "row-with-native-restriction", publicInfo: "不公开", championId: 9 },
+        { gameId: "row-with-native-public-label", publicInfo: "公开", championId: 10 },
+        { gameId: "row-with-hidden-flag", hidden: true, championId: 11 },
+        { gameId: "row-with-unknown-flag", visibility: "unknown", championId: 12 },
+      );
+      return payload;
+    },
+  });
+  const result = await search(request());
+  assert.equal(result.profile.publicInfo, "公开");
+  assert.equal(result.profile.battleInfo.publicInfo, undefined);
+  assert.equal(result.profile.battleInfo.historyVisibility, undefined);
+  assert.equal(result.profile.battleInfo.level, 87);
+  assert.equal(result.histories.SOLO_DUO.publicInfo, "公开");
+  assert.equal(result.histories.FLEX.publicInfo, "公开");
+  assert.deepEqual(result.histories.SOLO_DUO.data, [
+    { gameId: "solo-1", queueId: 420, championId: 103, gameCreation: 1741401131000, position: "MID" },
+    { gameId: "private-game", queueId: 420, visibility: "private" },
+    { gameId: "unknown-game", queueId: 420, championId: 2 },
+    { gameId: "row-with-native-public-label", championId: 10 },
+    { gameId: "row-with-hidden-flag", hidden: true },
+    { gameId: "row-with-unknown-flag", visibility: "unknown" },
+  ]);
+  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "flex-1", queue_id: 440, championId: "103", isWin: 1 }]);
+  assert.doesNotMatch(JSON.stringify(result), /redact|row-with-native-restriction/);
+});
+
+test("a native public envelope never overrides an explicit restriction", async () => {
+  const search = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = nativeRankedResponse(query);
+      payload.profile.battleInfo.visibility = "private";
+      payload.histories.FLEX.historyVisibility = "unknown";
+      return payload;
+    },
+  });
+  const result = await search(request());
+  assert.equal(result.profile.publicInfo, "公开");
+  assert.equal(result.profile.battleInfo.visibility, "private");
+  assert.equal(result.profile.battleInfo.level, undefined);
+  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, []);
+  assert.equal(result.histories.FLEX.historyVisibility, "unknown");
+  assert.deepEqual(result.histories.FLEX.data, []);
+  assert.deepEqual(result.histories.SOLO_DUO.data, []);
+});
+
+test("other native labels fail closed and a legacy row cannot declare the envelope public", async () => {
+  for (const label of [null, true, "public", " 公开", "公开 ", "不公开"]) {
+    const search = createDeepwardRankedLookup({
+      secret,
+      lookupRanked(query) {
+        const payload = rankedResponse(query);
+        payload.histories.FLEX.publicInfo = label;
+        return payload;
+      },
+    });
+    await assert.rejects(search(request()), { code: "provider_visibility" });
+  }
+  const legacy = createDeepwardRankedLookup({
+    secret,
+    lookupRanked(query) {
+      const payload = rankedResponse(query);
+      payload.histories.FLEX.data = [{ gameId: "row-from-legacy", publicInfo: "公开", championId: 9 }];
+      return payload;
+    },
+  });
+  const result = await legacy(request());
+  assert.equal(result.histories.FLEX.publicInfo, undefined);
+  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "row-from-legacy" }]);
 });
 
 test("a wrong or missing identity in either queue fails the whole verified response", async () => {

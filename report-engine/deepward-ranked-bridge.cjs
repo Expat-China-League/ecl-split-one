@@ -4,6 +4,7 @@ const { createHash, timingSafeEqual } = require("node:crypto");
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
 
 const AREAS = new Set([1, 31]);
+const NATIVE_PUBLIC_INFO = "公开";
 const VISIBILITY_FIELDS = ["visibility", "historyVisibility", "identityVisibility"];
 const RESTRICTION_FIELDS = ["hidden", "private", "isPrivate", "isHidden", "historyHidden"];
 const PRIVACY_FIELDS = [...VISIBILITY_FIELDS, ...RESTRICTION_FIELDS];
@@ -67,11 +68,15 @@ function isRestricted(flags) {
     || RESTRICTION_FIELDS.some((key) => flags[key] != null && ![false, 0, "0", "false"].includes(flags[key]));
 }
 
-function allowsDisclosure(flags) {
-  return !isRestricted(flags) && [flags.visibility, flags.historyVisibility].some(saysPublic);
+function allowsDisclosure(flags, nativeScope = false) {
+  return !isRestricted(flags) && (nativeScope || [flags.visibility, flags.historyVisibility].some(saysPublic));
 }
 
-function projectGame(game, queueId) {
+function allowsEnvelopeDisclosure(envelope, subject) {
+  return !isRestricted(envelope) && allowsDisclosure(subject, envelope.publicInfo === NATIVE_PUBLIC_INFO);
+}
+
+function projectGame(game, queueId, nativeScope) {
   const gameId = Number.isSafeInteger(game?.gameId) ? String(game.gameId) : cleanId(game?.gameId, 256);
   if (!gameId) {
     throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
@@ -79,11 +84,12 @@ function projectGame(game, queueId) {
   const rawQueue = game?.queueId ?? game?.queue_id;
   if ((rawQueue != null && Number(rawQueue) !== queueId)
       || (game.gameType != null && game.gameType !== "MATCHED_GAME")
-      || (game.gameMode != null && game.gameMode !== "CLASSIC")) return [];
+      || (game.gameMode != null && game.gameMode !== "CLASSIC")
+      || (game.publicInfo != null && game.publicInfo !== NATIVE_PUBLIC_INFO)) return [];
 
   const flags = readPrivacy(game);
   const scope = pickScalars(game, GAME_SCOPE_FIELDS);
-  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags) ? pickScalars(game, GAME_FIELDS) : {}) }];
+  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? pickScalars(game, GAME_FIELDS) : {}) }];
 }
 
 function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAllowsDisclosure = true) {
@@ -97,15 +103,20 @@ function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAll
   if (queueId && !Array.isArray(result.data)) {
     throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
   }
+  if ((Object.hasOwn(result, "publicInfo") && result.publicInfo !== NATIVE_PUBLIC_INFO)
+      || (subject.publicInfo != null && subject.publicInfo !== NATIVE_PUBLIC_INFO)) {
+    throw new GameFinderBrokerError("The provider has not confirmed public visibility.", { status: 502, code: "provider_visibility" });
+  }
 
-  const envelopeFlags = readPrivacy(result);
+  const nativeScope = result.publicInfo === NATIVE_PUBLIC_INFO;
+  const envelopeFlags = { ...readPrivacy(result), ...(nativeScope ? { publicInfo: NATIVE_PUBLIC_INFO } : {}) };
   const subjectFlags = readPrivacy(subject);
-  const canDisclose = profileAllowsDisclosure && !isRestricted(envelopeFlags) && allowsDisclosure(subjectFlags);
+  const canDisclose = profileAllowsDisclosure && allowsEnvelopeDisclosure(envelopeFlags, subjectFlags);
   const rankRows = canDisclose && !queueId && Array.isArray(subject.mapOneInfoList)
     ? subject.mapOneInfoList.slice(0, 8).map((rank) => pickScalars(rank, RANK_FIELDS))
     : [];
   const history = canDisclose && queueId
-    ? result.data.slice(0, 20).flatMap((game) => projectGame(game, queueId))
+    ? result.data.slice(0, 20).flatMap((game) => projectGame(game, queueId, nativeScope))
     : [];
 
   return {
@@ -126,7 +137,7 @@ function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAll
 function projectRanked(result, query) {
   const profile = projectEnvelope(result?.profile, query);
   const identity = { ...query, openId: profile.battleInfo.openId };
-  const profileAllowsDisclosure = !isRestricted(profile) && allowsDisclosure(profile.battleInfo);
+  const profileAllowsDisclosure = allowsEnvelopeDisclosure(profile, profile.battleInfo);
   return {
     profile,
     histories: {
