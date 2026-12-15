@@ -264,6 +264,72 @@ test("duplicate general responses across all three filters yield one exact gener
   assert.equal(calls, 1);
 });
 
+function alternateRoster({ mode = "full", update = () => {}, queueId = 0, native = true, bound = true,
+  openId = "P".repeat(56), proof = true } = {}) {
+  const query = { ...input, openId, queueId };
+  const matchProofs = createDeepwardRankedMatchProofs();
+  const result = rankedResult();
+  result.profile.battleInfo.openId = openId;
+  if (!queueId) result.profile.data = result.histories.FLEX.data = result.histories.SOLO_DUO.data;
+  matchProofs.remember(query, projectRanked(result, query));
+  const lookupDetail = () => {
+    const response = nativeResponse({
+      query, editUrl(url) { if (!bound) url.searchParams.set("gameId", "another"); },
+      update({ data }) {
+        const roster = data.wgBattleDetailInfo;
+        roster.forEach((player, i) => { player.openIdNow = "R".repeat(43) + i; });
+        roster[1].nickNameStr = "****";
+        update(roster, data);
+      },
+    });
+    return native ? response : { ...response.raw, data: { ...response.raw.data, gameId: input.gameId, queueId } };
+  };
+  return createDeepwardRankedDetail({ secret, lookupDetail, run: action,
+    matchProofs: proof ? matchProofs : undefined })(request(mode, query));
+}
+
+test("a native general roster with different provider ID formats requires an exact player and verified card", async () => {
+  const full = await alternateRoster();
+  assert.equal(full.state, "ready");
+  const roster = full.detail.data.wgBattleDetailInfo;
+  assert.equal(roster.length, 10);
+  assert.equal(roster[0].openIdNow, "P".repeat(56));
+  assert.equal(roster[0].nickNameStr, input.riotId);
+  assert.equal(roster[1].nickNameStr, undefined);
+  assert.ok(roster.slice(1).every(p => p.openIdNow.startsWith("participant-")));
+  assert.ok(!JSON.stringify(full).includes("R".repeat(43)));
+  const preview = await alternateRoster({ mode: "preview" });
+  assert.equal(preview.state, "ready");
+  assert.equal(preview.preview.kills, 7);
+});
+
+test("a matching name alone cannot substitute for conflicting or incomplete match evidence", async () => {
+  for (const options of [
+    { queueId: 420 }, { native: false }, { bound: false }, { proof: false }, { openId: "P".repeat(44) },
+    ...[
+      r => { r[0].nickNameStr = "****"; r[0].nickName = input.riotId; },
+      r => { r[0].identityVisibility = "private"; },
+      r => { r[0].nickNameStr = "River Fixture#XX"; },
+      r => { r[1].nickName = input.riotId; },
+      r => { r[1].nickNameStr = input.riotId.toUpperCase(); },
+      r => { r[0].translateAreaId = 31; },
+      (r, data) => { delete r[0].translateAreaId; data.areaId = 1; },
+      r => { r[1].openIdNow = "P".repeat(56); },
+      r => { r[1].openIdNow = "X".repeat(56); },
+      r => { r[0].openIdNow = r[2].openIdNow; },
+      r => { r[0].detailChampionId = 99; },
+      r => { r[0].scoreInfo = "7/2/7"; },
+      (r, data) => { data.teamDetails[0].win = "Fail"; data.teamDetails[1].win = "Win"; },
+      (r, data) => { data.teamDetails[0].totalKills++; },
+      (r, data) => { data.gameTime = 1400; },
+    ].map(update => ({ update })),
+  ]) {
+    for (const mode of ["preview", "full"]) {
+      assert.deepEqual(await alternateRoster({ ...options, mode }), { state: "unavailable" });
+    }
+  }
+});
+
 test("only exact multi-game general mirrors lose an implicit ranked scope", () => {
   const proofs = createDeepwardRankedMatchProofs();
   for (const [name, queueId] of [["SOLO_DUO", 420], ["FLEX", 440]]) {
