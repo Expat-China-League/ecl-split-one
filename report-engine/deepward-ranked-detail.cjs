@@ -94,13 +94,37 @@ function sameMode(data, query, native, proof) {
     (native || queues.length > 0) && queues.every((value) => value === query.queueId);
 }
 
+function sameArea(subject, query, data, allowGameArea) {
+  const declaredAreas = [subject?.translateAreaId, subject?.areaId, subject?.area].filter((value) => value != null);
+  if (!declaredAreas.length && allowGameArea) declaredAreas.push(...[data.areaId, data.area].filter((value) => value != null));
+  return declaredAreas.length > 0 && declaredAreas.every((value) => numeric(value) === query.areaId);
+}
+
 function sameSubject(subject, query, data, profile = false) {
   const name = profile ? subject?.nameInfoNew : subject?.nickNameStr || subject?.nickName;
   const id = profile ? subject?.openId : subject?.openIdNow;
-  const declaredAreas = [subject?.translateAreaId, subject?.areaId, subject?.area].filter((value) => value != null);
-  if (!declaredAreas.length && !profile) declaredAreas.push(...[data.areaId, data.area].filter((value) => value != null));
   return identifier(id) === query.openId && riotIdKey(name) === riotIdKey(query.riotId) &&
-    declaredAreas.length > 0 && declaredAreas.every((value) => numeric(value) === query.areaId);
+    sameArea(subject, query, data, !profile);
+}
+
+function rosterSubject(players, query, data, native, proof) {
+  const targets = players.filter((player) => identifier(player?.openIdNow) === query.openId);
+  if (targets.length) return targets.length === 1 && sameSubject(targets[0], query, data) ? targets[0] : null;
+
+  // One native general feed uses a different ID format for the entire roster.
+  // The shape only selects the format. The bound URL, verified card and full
+  // team checks still have to agree before emitting either a preview or a roster.
+  if (!native || !proof || query.queueId !== GENERAL || query.openId.length !== 56 ||
+      players.length !== 10 || players.some((p) => clean(p?.openIdNow).length !== 44)) return null;
+  const key = riotIdKey(query.riotId);
+  if (!key || /[*＊…]/u.test(key)) return null;
+  const matches = players.filter((p) => [p.nickNameStr, p.nickName].some((name) => riotIdKey(name) === key));
+  if (matches.length !== 1) return null;
+  const [subject] = matches;
+  if ((subject.identityVisibility != null && clean(subject.identityVisibility).toLowerCase() !== "public") ||
+      riotIdKey(subject.nickNameStr || subject.nickName) !== key ||
+      !sameArea(subject, query, data, false)) return null;
+  return subject;
 }
 
 function sameScore(left, right) {
@@ -319,8 +343,7 @@ function projectRankedDetail(response, query, foreignId, proof) {
       ((!native || data.gameId != null) && identifier(data.gameId) !== query.gameId)) return unavailable();
 
   const players = Array.isArray(data.wgBattleDetailInfo) ? data.wgBattleDetailInfo : [];
-  const targets = players.filter((player) => identifier(player?.openIdNow) === query.openId);
-  const subject = targets.length === 1 && sameSubject(targets[0], query, data) ? targets[0] : null;
+  const subject = rosterSubject(players, query, data, native, proof);
   const profile = record(raw.battleInfo);
   if (profile && !sameSubject(profile, query, data, true)) return unavailable();
   if (!subject || (native && !proof)) return unavailable();

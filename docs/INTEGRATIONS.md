@@ -146,6 +146,8 @@ Use `queueId` 420 for Solo/Duo, 440 for Flex and 0 for general history. Zero is 
 
 The authenticated history page supplies numeric recent and career stats for the verified profile. History cards preserve supplied item slots, combat score and duration, with a fallback to parsing the numeric score and duration from native titles. The broker accepts native match data only when the response URL binds the requested player, server and game, and the history matches the subject, champion, score and team outcome. The broker caches bounded verification records for five minutes and can recheck the profile and both history filters after a cache miss.
 
+Some native general matches use a 56-character profile ID and ten distinct 44-character roster IDs. In that format only, a roster without a matching provider ID can identify the subject by a single unmasked full Riot ID with an explicit matching server. The response URL must bind the exact profile and game. The verified history card, champion, combat score, team outcome and roster checks still apply. This applies to one match and creates no persistent identity mapping.
+
 The broker runs one Deepward request at a time, with at most two profile requests and eight match requests per minute, up to nine combined. It stops starting new upstream calls after 45 seconds. The route reads provider data without writing ECL records.
 
 ## KOOK
