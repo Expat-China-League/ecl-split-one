@@ -23,7 +23,7 @@ const { startGameFinderBrokerServer } = require("./game-finder-broker-server.cjs
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
 const { createDeepwardRankedLookup, createDeepwardRequestGate, projectRanked } = require("./deepward-ranked-bridge.cjs");
 const {
-  bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs, explicitlyPrivate, matchesNativeDetailUrl,
+  bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs, matchesNativeDetailUrl,
 } = require("./deepward-ranked-detail.cjs");
 const { observeRankedPerformance } = require("./deepward-performance.cjs");
 const { processViewerRefreshJob } = require("./viewer-refresh-worker.cjs");
@@ -1871,7 +1871,7 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
     },
   };
   const performancePage = includePerformance && browserPagePromise ? await browserPagePromise.catch(() => null) : null;
-  const readPerformance = performancePage ? observeRankedPerformance(performancePage, LZYUMI_REFERER) : null;
+  const readPerformance = performancePage ? observeRankedPerformance(performancePage, LZYUMI_REFERER, areaId) : null;
   try {
     const verified = await lookupVerifiedProviderProfile({
       riotId: requestedRiotId,
@@ -1882,7 +1882,7 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
     const player = providerLookupPlayer(verified.resolvedRiotId, areaId, verified.openId);
     const histories = {};
     for (const [queue, filter] of [["SOLO_DUO", 2], ["FLEX", 3]]) {
-      // Each response must carry its own verified identity and provider privacy flags.
+      // Each populated history must independently verify the profile's exact identity.
       const source = await fetchRecentGamesForPlayerViaLzyumi(player, {
         filters: [filter],
         allCount: 20,
@@ -1891,10 +1891,8 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
         lookupOrder: "open-id-then-name",
         requestBudget,
       });
-      if (!source) {
-        throw new GameFinderBrokerError("The provider queue could not be verified.", { status: 502, code: "provider_unavailable" });
-      }
-      histories[queue] = source.profile;
+      // A provider miss is not a verified empty history. Never borrow the profile's identity.
+      histories[queue] = source?.profile ?? null;
     }
     return { profile: verified.profile, histories, performance: await readPerformance?.read(verified.openId) };
   } finally {
@@ -1919,14 +1917,7 @@ async function lookupDeepwardRankedDetail({ openId, gameId, areaId }, { deadline
       recoverSession: recoverLzyumiBrowserSession,
     });
   }
-  return fetchDetailForSource({ openId, areaId }, { gameId }, {
-    beforeLzyumiRequest,
-    validateDetail(raw) {
-      // The projection independently checks the exact game and subject before accepting a privacy result.
-      if (String(raw?.code) === "1" && [raw, raw?.data].some(explicitlyPrivate)) return raw;
-      return assertLzyumiDetailResponse(raw);
-    },
-  });
+  return fetchDetailForSource({ openId, areaId }, { gameId }, { beforeLzyumiRequest });
 }
 
 async function findCustomGames({ riotId: requestedRiotId, areaId, targetDate, dayWindow }) {

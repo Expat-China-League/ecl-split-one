@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs } = require("../deepward-ranked-detail.cjs");
-const { createDeepwardRequestGate } = require("../deepward-ranked-bridge.cjs");
+const { createDeepwardRequestGate, projectRanked } = require("../deepward-ranked-bridge.cjs");
 const { createGameFinderBrokerRequestHandler } = require("../game-finder-broker-server.cjs");
 const { makeRankedDetail } = require("./fixtures/deepward-ranked-detail.cjs");
 
@@ -57,7 +57,8 @@ test("returns all supplied roster names without foreign provider IDs or invented
   const result = await search(request("full"));
   const { data } = result.detail;
   assert.equal(result.state, "ready");
-  assert.equal(data.visibility, "public");
+  assert.equal(data.visibility, undefined);
+  assert.equal(result.detail.publicInfo, "公开");
   assert.equal(data.wgBattleDetailInfo.length, 10);
   assert.equal(data.wgBattleDetailInfo[0].nickNameStr, input.riotId);
   assert.equal(data.wgBattleDetailInfo[1].nickNameStr, "Fixture Roster 1#EUW");
@@ -69,15 +70,15 @@ test("returns all supplied roster names without foreign provider IDs or invented
   assert.doesNotMatch(JSON.stringify(result), /fixture-foreign|redact-/);
 });
 
-test("requires exact public ranked match, queue, server, and subject before disclosure", async () => {
+test("requires a successful exact ranked match, queue, server and subject before projection", async () => {
   for (const alter of [
-    (response) => { delete response.publicInfo; },
+    (response) => { response.code = 6; },
     (response) => { response.data.gameId = "wrong-game"; },
     (response) => { response.data.queue_id = 440; },
     (response) => { response.data.gameType = "CUSTOM_GAME"; },
     (response) => { response.data.wgBattleDetailInfo[0].translateAreaId = 31; },
     (response) => { response.data.wgBattleDetailInfo[0].nickNameStr = "Wrong#DW"; },
-    (response) => { response.data.wgBattleDetailInfo[3].private = true; },
+    (response) => { response.data.areaId = 31; },
     (response) => { response.data.wgBattleDetailInfo[3].openIdNow = response.data.wgBattleDetailInfo[4].openIdNow; },
   ]) {
     const response = makeRankedDetail();
@@ -88,20 +89,24 @@ test("requires exact public ranked match, queue, server, and subject before disc
   }
 });
 
-test("withholds only an explicitly private result verified for the requested game and subject", async () => {
+test("preserves annotations on a complete authorized result and never invents absent details", async () => {
   const response = makeRankedDetail();
+  delete response.publicInfo;
   response.data.visibility = "private";
   const search = createDeepwardRankedDetail({ secret, lookupDetail: async () => response, run: action });
-  assert.deepEqual(await search(request("full")), { state: "withheld" });
+  const result = await search(request("full"));
+  assert.equal(result.state, "ready");
+  assert.equal(result.detail.publicInfo, undefined);
+  assert.equal(result.detail.data.visibility, "private");
   assert.deepEqual(await search(request("preview", { areaId: 31 })), { state: "unavailable" });
   delete response.data.wgBattleDetailInfo;
   response.battleInfo = { openId: input.openId, nameInfoNew: input.riotId, areaId: input.areaId };
-  assert.deepEqual(await search(request("full")), { state: "withheld" });
+  assert.deepEqual(await search(request("full")), { state: "unavailable" });
   response.battleInfo.nameInfoNew = "Unrelated#DW";
   assert.deepEqual(await search(request("full")), { state: "unavailable" });
 });
 
-test("uses exact public history and a provider response URL to verify native detail", async () => {
+test("uses exact verified history and a provider response URL to verify native detail", async () => {
   const matchProofs = createDeepwardRankedMatchProofs();
   matchProofs.remember(input, rankedResult());
   const search = createDeepwardRankedDetail({ secret, matchProofs, lookupDetail: async () => nativeResponse(), run: action });
@@ -129,6 +134,7 @@ test("native rosters retain verified stats when individual Riot IDs are missing,
     delete players[3].nickNameStr;
     players[4].nickNameStr = "no tag";
     players[5].translateAreaId = 31;
+    players[5].identityVisibility = "public";
     players[6].nickNameStr = players[7].nickNameStr.toUpperCase();
     players[8].nickNameStr = input.riotId;
     delete players[9].nickNameStr;
@@ -138,6 +144,7 @@ test("native rosters retain verified stats when individual Riot IDs are missing,
   const { detail } = await search(request("full"));
   const players = detail.data.wgBattleDetailInfo;
   assert.equal(players.length, 10);
+  assert.equal(players[5].identityVisibility, undefined);
   assert.deepEqual(players.map((p) => p.nickNameStr).filter(Boolean), [input.riotId, "测试名字#56789"]);
   assert.ok(players.every((p) => p.scoreInfo === "7/2/6"));
   assert.doesNotMatch(JSON.stringify(detail), /fixture-foreign|Fixture Roster/);
@@ -168,7 +175,7 @@ test("native match proof cannot bypass identity, queue or response binding", asy
   assert.deepEqual(await unproved(request("full")), { state: "unavailable" });
 });
 
-test("native detail rejects contradictory scores, champions, outcomes and privacy", async () => {
+test("native detail rejects contradictory scores, champions, outcomes and game IDs", async () => {
   const matchProofs = createDeepwardRankedMatchProofs();
   matchProofs.remember(input, rankedResult());
   for (const update of [
@@ -176,22 +183,29 @@ test("native detail rejects contradictory scores, champions, outcomes and privac
     (response) => { response.data.wgBattleDetailInfo[0].detailChampionId = 75; },
     (response) => { response.data.wgBattleDetailInfo[0].win = "Fail"; },
     (response) => { response.data.wgBattleDetailInfo[9].win = "Win"; },
-    (response) => { response.data.wgBattleDetailInfo[9].private = true; },
     (response) => { response.data.wgBattleDetailInfo[0].areaId = 31; },
     (response) => { response.data.teamDetails[1].totalKills = 88; },
     (response) => { response.data.queueId = 440; },
     (response) => { response.data.gameId = "unexpected-id"; },
-    (response) => { response.publicInfo = "unrecognized"; },
+    (response) => { response.code = 8; },
   ]) {
     const search = createDeepwardRankedDetail({ secret, matchProofs, lookupDetail: async () => nativeResponse({ update }), run: action });
     assert.deepEqual(await search(request("full")), { state: "unavailable" });
   }
-  const update = (response) => { response.data.visibility = "hidden"; };
+  const update = (response) => {
+    response.publicInfo = "unrecognized";
+    response.data.visibility = "hidden";
+    response.data.wgBattleDetailInfo[9].private = true;
+  };
   const search = createDeepwardRankedDetail({ secret, matchProofs, lookupDetail: async () => nativeResponse({ update }), run: action });
-  assert.deepEqual(await search(request("full")), { state: "withheld" });
+  const { detail } = await search(request("full"));
+  assert.equal(detail.publicInfo, "unrecognized");
+  assert.equal(detail.data.visibility, "hidden");
+  assert.equal(detail.data.wgBattleDetailInfo[9].nickNameStr, undefined);
+  assert.equal(detail.data.wgBattleDetailInfo[9].detailChampionId, 19);
 });
 
-test("refreshes expired proof once and refuses non-public or ambiguous history before opening detail", async () => {
+test("refreshes expired proof once and refuses ambiguous history as ranked", async () => {
   let now = 0;
   const matchProofs = createDeepwardRankedMatchProofs({ now: () => now, ttlMs: 100 });
   let freshLookups = 0;
@@ -207,14 +221,173 @@ test("refreshes expired proof once and refuses non-public or ambiguous history b
   now = 100;
   result = rankedResult();
   result.histories.SOLO_DUO.publicInfo = "未知";
-  assert.equal((await search(request("preview"))).state, "unavailable");
+  assert.equal((await search(request("preview"))).state, "ready");
   assert.equal(freshLookups, 2);
-  assert.equal(detailLookups, 2);
+  assert.equal(detailLookups, 3);
   const replay = rankedResult();
   replay.histories.FLEX.data = replay.histories.SOLO_DUO.data;
   matchProofs.remember(input, replay);
   assert.equal((await search(request("full"))).state, "unavailable");
-  assert.equal(detailLookups, 2);
+  assert.equal(detailLookups, 3);
+  assert.equal((await search(request("preview", { queueId: 0 }))).state, "ready");
+  assert.equal(detailLookups, 4);
+});
+
+test("duplicate general responses across all three filters yield one exact general proof per game", async () => {
+  const result = rankedResult();
+  const matchProofs = createDeepwardRankedMatchProofs();
+  const template = result.histories.SOLO_DUO.data[0];
+  const ten = Array.from({ length: 10 }, (_, i) => ({ ...template, gameId: i ? "fixture-" + i : input.gameId, private: true }));
+  for (const response of [result.profile, ...Object.values(result.histories)]) {
+    response.publicInfo = "未知";
+    response.data = [...ten, ...ten];
+  }
+  matchProofs.remember(input, projectRanked(result, input));
+  for (const row of ten) {
+    const query = { ...input, gameId: row.gameId };
+    assert.equal(matchProofs.get(query), null);
+    assert.equal(matchProofs.get({ ...query, queueId: 440 }), null);
+    assert.equal(matchProofs.get({ ...query, queueId: 0 }).champion, 103);
+  }
+  let calls = 0;
+  const search = createDeepwardRankedDetail({ secret, matchProofs, run: action,
+    lookupDetail() { calls += 1; return nativeResponse(); },
+  });
+  for (const override of [{ queueId: 420 }, { queueId: 440 }, { queueId: 0, gameId: "other" }, { queueId: 0, openId: "other" }]) {
+    assert.deepEqual(await search(request("full", override)), { state: "unavailable" });
+  }
+  assert.equal(calls, 0);
+  const resultDetail = await search(request("full", { queueId: 0 }));
+  assert.equal(resultDetail.state, "ready");
+  assert.equal(resultDetail.detail.data.queueId, 0);
+  assert.equal(resultDetail.detail.data.wgBattleDetailInfo.length, 10);
+  assert.equal(calls, 1);
+});
+
+test("only exact multi-game general mirrors lose an implicit ranked scope", () => {
+  const proofs = createDeepwardRankedMatchProofs();
+  for (const [name, queueId] of [["SOLO_DUO", 420], ["FLEX", 440]]) {
+    const rows = rankedResult();
+    const first = rows.histories.SOLO_DUO.data[0];
+    const second = { ...first, gameId: "second" };
+    const single = { ...input, queueId };
+    const general = { ...input, queueId: 0 };
+    const list = rows.histories[name];
+    const other = name === "SOLO_DUO" ? "FLEX" : "SOLO_DUO";
+    rows.histories[other] = null;
+    const remember = () => proofs.remember(input, projectRanked(rows, input));
+    rows.profile.data = [first, second];
+    list.data = [second, first, first];
+    remember();
+    assert.equal(proofs.get(single), null);
+    assert.equal(proofs.get(general).queueId, 0);
+    rows.histories[other] = { ...rows.profile, data: [] };
+    remember();
+    assert.equal(proofs.get(general).queueId, 0);
+    list.data = [{ ...first, queueId }, second];
+    remember();
+    assert.equal(proofs.get(single).queueId, queueId);
+    assert.equal(proofs.get({ ...general, gameId: "second" }).queueId, 0);
+    list.data = [first, first];
+    remember();
+    assert.equal(proofs.get(single).queueId, queueId);
+    rows.profile.data = [first];
+    remember();
+    assert.equal(proofs.get(single).queueId, queueId);
+    rows.profile.data = [first, second];
+    list.data = [first, second];
+    rows.histories[other].data = [{ ...first, gameId: "third" }];
+    remember();
+    assert.equal(proofs.get(single).queueId, queueId);
+  }
+});
+
+test("complementary verified cards must agree on local time without a provider year", () => {
+  const proofs = createDeepwardRankedMatchProofs();
+  const rows = rankedResult();
+  rows.profile.data = [{ gameId: input.gameId, championId: 103, titleTime: "【中单】 1-7 3:09:20" }];
+  rows.histories.SOLO_DUO.data = [
+    { gameId: input.gameId, scoreInfo: "7/2/6", titleTime: "01-07T03:09" },
+    { gameId: input.gameId, isWin: 1, titleTime: "1-07 03:09" },
+  ];
+  const remember = () => proofs.remember(input, projectRanked(rows, input));
+  remember();
+  assert.equal(proofs.get(input).champion, 103);
+  assert.equal(proofs.get(input).outcome, "win");
+  assert.deepEqual(proofs.get(input).kda, { kills: 7, deaths: 2, assists: 6 });
+  rows.histories.SOLO_DUO.data[0].titleTime = "01-07 03:10";
+  remember();
+  assert.equal(proofs.get(input), null);
+  rows.histories.SOLO_DUO.data[0].titleTime = "01-08 03:09";
+  remember();
+  assert.equal(proofs.get(input), null);
+  rows.histories.SOLO_DUO.data[0].titleTime = "1-7 3:09";
+  rows.histories.SOLO_DUO.data[0].openId = "foreign-id";
+  remember();
+  assert.equal(proofs.get(input), null);
+  proofs.remember(input, rows);
+  assert.equal(proofs.get(input), null);
+});
+
+test("profile-only games accept the matching native mode and provider queue only", async () => {
+  const matchProofs = createDeepwardRankedMatchProofs();
+  for (const [providerQueue, gameMode] of [[450, "ARAM"], [420, "CLASSIC"]]) {
+    const result = rankedResult();
+    result.profile.data = [{ ...result.histories.SOLO_DUO.data[0], queue_id: providerQueue, gameMode }];
+    result.histories = { SOLO_DUO: null, FLEX: null };
+    matchProofs.remember(input, projectRanked(result, input));
+    assert.equal(matchProofs.get(input), null);
+    const lookup = (patch) => createDeepwardRankedDetail({ secret, matchProofs, run: action,
+      lookupDetail: () => nativeResponse({ update(response) {
+        Object.assign(response.data, { queueId: providerQueue, gameMode }, patch);
+      } }),
+    })(request("full", { queueId: 0 }));
+    const { detail } = await lookup({});
+    assert.equal(detail.data.gameMode, gameMode);
+    assert.equal(detail.data.queueId, 0);
+    for (const patch of [{ queueId: 440 }, { gameMode: "WRONG" }, { gameId: "other" }, { areaId: 31 }]) {
+      assert.deepEqual(await lookup(patch), { state: "unavailable" });
+    }
+  }
+});
+
+test("contradictory cards yield no proof and a consistent queue needs matching evidence", () => {
+  const proofs = createDeepwardRankedMatchProofs();
+  const rows = rankedResult();
+  const game = rows.histories.SOLO_DUO.data[0];
+  rows.histories.SOLO_DUO.data.push({ ...game });
+  rows.histories.FLEX.data = [{ ...game }];
+  rows.profile.data = [{ ...game, queueId: 420 }];
+  proofs.remember(input, projectRanked(rows, input));
+  assert.equal(proofs.get(input).queueId, 420);
+  for (const patch of [{ queue_id: 440 }, { championId: 12 }, { scoreInfo: "0/1/2" }, { isWin: 2 }, { gameTime: 1 }]) {
+    rows.histories.FLEX.data = [{ ...game, ...patch }];
+    proofs.remember(input, projectRanked(rows, input));
+    for (const queueId of [0, 420, 440]) assert.equal(proofs.get({ ...input, queueId }), null);
+  }
+  rows.histories.FLEX.data = [{ ...game, queueId: 420 }];
+  rows.histories.SOLO_DUO.data = [];
+  proofs.remember(input, projectRanked(rows, input));
+  assert.equal(proofs.get({ ...input, queueId: 0 }).providerQueue, 420);
+  rows.profile.data = [];
+  proofs.remember(input, projectRanked(rows, input));
+  for (const queueId of [0, 420, 440]) assert.equal(proofs.get({ ...input, queueId }), null);
+});
+
+test("a direct general detail cannot contradict its history or run without proof", async () => {
+  const proofs = createDeepwardRankedMatchProofs();
+  const rows = rankedResult();
+  rows.profile.data = [{ ...rows.histories.SOLO_DUO.data[0], queueId: 420 }];
+  rows.histories = { SOLO_DUO: null, FLEX: null };
+  proofs.remember(input, projectRanked(rows, input));
+  const response = makeRankedDetail();
+  const search = createDeepwardRankedDetail({ secret, run: action, matchProofs: proofs, lookupDetail: () => response });
+  const full = request("full", { queueId: 0 });
+  assert.equal((await search(full)).state, "ready");
+  response.data.wgBattleDetailInfo[0].detailChampionId = 1;
+  assert.equal((await search(full)).state, "unavailable");
+  const noProof = createDeepwardRankedDetail({ secret, run: action, lookupDetail: assert.fail });
+  assert.equal((await noProof(full)).state, "unavailable");
 });
 
 test("authenticates before reading the body and rejects unsupported requests before lookup", async () => {

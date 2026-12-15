@@ -84,7 +84,7 @@ test("visibility check distinguishes ambiguous, explicit and missing native mark
     payload.histories.SOLO_DUO.publicInfo = value;
     payload.histories.FLEX.data = [];
     const event = await diagnose(payload);
-    assert.equal(event.outcome, "provider_visibility");
+    assert.equal(event.outcome, "projected");
     assert.equal(event.profile.publicInfo, "public");
     assert.equal(event.solo.publicInfo, label);
     assert.equal(event.flex.data, "empty");
@@ -109,9 +109,13 @@ test("verified histories can contain rows while all three visibility labels are 
     assert.equal(scope.publicInfo, "unknown");
     assert.equal(scope.subjectFlags, "missing");
   }
-  assert.equal(event.outcome, "provider_visibility");
+  assert.equal(event.outcome, "projected");
   const lookup = createDeepwardRankedLookup({ secret, lookupRanked: () => payload });
-  await assert.rejects(lookup(request()), { status: 502, code: "provider_visibility" });
+  const result = await lookup(request());
+  for (const envelope of [result.profile, ...Object.values(result.histories)]) {
+    assert.equal(envelope.publicInfo, "未知");
+    assert.ok(envelope.data.length);
+  }
 });
 
 test("diagnostic reports conflicts without changing projection or disclosing data", async () => {
@@ -124,7 +128,10 @@ test("diagnostic reports conflicts without changing projection or disclosing dat
   assert.equal(event.profile.subjectFlags, "explicit_restriction");
   assert.equal(event.solo.flags, "unrecognized");
   assert.equal(event.flex.subjectFlags, "malformed");
-  assert.equal(event.outcome, "provider_malformed");
+  assert.equal(event.outcome, "projected");
+  const result = await createDeepwardRankedLookup({ secret, lookupRanked: () => payload })(request());
+  assert.equal(result.histories.FLEX.battleInfo.isHidden, undefined);
+  assert.equal(result.histories.FLEX.data[0].championId, "103");
   assert.deepEqual(payload, copy);
 });
 
@@ -166,7 +173,7 @@ test("visibility CLI accepts only one or two full identifiers and a supported se
 test("projects native KDA, duration and verified numeric career fields without returning markup", async () => {
   const page = new EventEmitter();
   const origin = "https://provider.example";
-  const watch = observeRankedPerformance(page, origin + "/vippc.html");
+  const watch = observeRankedPerformance(page, origin + "/vippc.html", 1);
   const reply = (subjectId, fields) => page.emit("response", {
     ok: () => true, request: () => ({ method: () => "GET" }),
     url: () => origin + "/lzyumi/lol/info/getPlayerRecentStat?openId=" + subjectId,
@@ -174,9 +181,15 @@ test("projects native KDA, duration and verified numeric career fields without r
   });
   reply("other", { kda: 7 });
   reply("hidden", { kda: 4, private: true });
+  reply("bad-id", { kda: 4, openId: "another-subject" });
+  reply("bad-area", { kda: 2, areaId: 31 });
+  reply("wrong-area&areaId=31", { kda: 3 });
   assert.equal(await watch.read(openId), null);
-  assert.equal(await watch.read("hidden"), null);
-  reply(openId, { kda: 2.7, kill_30days: 0, last_game_id: 1000, unknown: "redact" });
+  assert.equal(await watch.read("bad-id"), null);
+  assert.equal(await watch.read("bad-area"), null);
+  assert.equal(await watch.read("wrong-area"), null);
+  assert.deepEqual(await watch.read("hidden"), { recent: { kda: 4 }, career: { total_kills: 17 } });
+  reply(openId, { kda: "2.7", kill_30days: 0, death_30days: 0.3, last_game_id: 1000, unknown: "redact" });
   const payload = nativeRankedResponse(subject);
   payload.profile.battleInfo.iconId = 12;
   payload.performance = await watch.read(openId);
@@ -189,14 +202,14 @@ test("projects native KDA, duration and verified numeric career fields without r
   const projected = await lookup(request());
   assert.equal(projected.histories.SOLO_DUO.data[0].scoreInfo, "5/2/8");
   assert.equal(projected.histories.SOLO_DUO.data[0].gameTime, 1384);
-  assert.equal(projected.histories.SOLO_DUO.data[1].scoreInfo, undefined);
+  assert.equal(projected.histories.SOLO_DUO.data[1].scoreInfo, "5/2/8");
   assert.equal(projected.profile.battleInfo.iconId, 12);
   assert.deepEqual(projected.profile.battleInfo.performance, {
     recent: { kda: 2.7, kill_30days: 0 }, career: { total_kills: 17 },
   });
   assert.doesNotMatch(JSON.stringify(projected), /<br>|last_game_id|redact/);
   payload.profile.battleInfo.hidden = true;
-  assert.equal((await lookup(request())).profile.battleInfo.performance, undefined);
+  assert.deepEqual((await lookup(request())).profile.battleInfo.performance, projected.profile.battleInfo.performance);
 });
 
 test("returns only independently verified ranked fields and provider-supplied visibility", async () => {
@@ -206,11 +219,12 @@ test("returns only independently verified ranked fields and provider-supplied vi
   assert.equal(result.profile.battleInfo.level, 87);
   assert.equal(result.profile.battleInfo.historyVisibility, "public");
   assert.deepEqual(result.profile.battleInfo.mapOneInfoList, [{ type: "solo", tier: "Diamond", winPoint: 22 }]);
-  assert.deepEqual(result.profile.data, []);
+  assert.deepEqual(result.profile.data, [{ gameId: "unfiltered-game" }]);
   assert.deepEqual(result.histories.SOLO_DUO.data, [
     { gameId: "solo-1", queueId: 420, visibility: "public", championId: 103, gameCreation: 1741401131000, position: "MID" },
-    { gameId: "private-game", queueId: 420, visibility: "private" },
-    { gameId: "unknown-game", queueId: 420 },
+    { gameId: "private-game", queueId: 420, visibility: "private", championId: 1, gameCreation: 1741401131000 },
+    { gameId: "unknown-game", queueId: 420, championId: 2 },
+    { gameId: "wrong-queue", queueId: 440, visibility: "public" },
   ]);
   assert.deepEqual(result.histories.FLEX.data, [
     { gameId: "flex-1", queue_id: 440, visibility: "public", championId: "103", isWin: 1 },
@@ -218,7 +232,7 @@ test("returns only independently verified ranked fields and provider-supplied vi
   assert.doesNotMatch(JSON.stringify(result), /redact/);
 });
 
-test("withholds unverified profile and history data and retains explicit privacy flags", async () => {
+test("missing and explicit scope annotations do not hide verified profile or history fields", async () => {
   const search = createDeepwardRankedLookup({
     secret,
     lookupRanked(query) {
@@ -230,11 +244,11 @@ test("withholds unverified profile and history data and retains explicit privacy
   });
   const result = await search(request());
   assert.equal(result.profile.battleInfo.historyVisibility, undefined);
-  assert.equal(result.profile.battleInfo.level, undefined);
-  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, []);
+  assert.equal(result.profile.battleInfo.level, 87);
+  assert.equal(result.profile.battleInfo.mapOneInfoList[0].tier, "Diamond");
   assert.equal(result.histories.FLEX.isHidden, true);
-  assert.deepEqual(result.histories.SOLO_DUO.data, []);
-  assert.deepEqual(result.histories.FLEX.data, []);
+  assert.equal(result.histories.SOLO_DUO.data.length, 4);
+  assert.equal(result.histories.FLEX.data.length, 1);
 });
 
 test("keeps the native public label on each independently verified envelope", async () => {
@@ -262,17 +276,19 @@ test("keeps the native public label on each independently verified envelope", as
   assert.equal(result.histories.FLEX.publicInfo, "公开");
   assert.deepEqual(result.histories.SOLO_DUO.data, [
     { gameId: "solo-1", queueId: 420, championId: 103, gameCreation: 1741401131000, position: "MID" },
-    { gameId: "private-game", queueId: 420, visibility: "private" },
+    { gameId: "private-game", queueId: 420, visibility: "private", championId: 1, gameCreation: 1741401131000 },
     { gameId: "unknown-game", queueId: 420, championId: 2 },
-    { gameId: "row-with-native-public-label", championId: 10 },
-    { gameId: "row-with-hidden-flag", hidden: true },
-    { gameId: "row-with-unknown-flag", visibility: "unknown" },
+    { gameId: "wrong-queue", queueId: 440, visibility: "public" },
+    { gameId: "row-with-native-restriction", publicInfo: "不公开", championId: 9 },
+    { gameId: "row-with-native-public-label", publicInfo: "公开", championId: 10 },
+    { gameId: "row-with-hidden-flag", hidden: true, championId: 11 },
+    { gameId: "row-with-unknown-flag", visibility: "unknown", championId: 12 },
   ]);
   assert.deepEqual(result.histories.FLEX.data, [{ gameId: "flex-1", queue_id: 440, championId: "103", isWin: 1 }]);
-  assert.doesNotMatch(JSON.stringify(result), /redact|row-with-native-restriction/);
+  assert.doesNotMatch(JSON.stringify(result), /redact/);
 });
 
-test("a native public envelope never overrides an explicit restriction", async () => {
+test("keeps distinct labels on a conflicting envelope and subject", async () => {
   const search = createDeepwardRankedLookup({
     secret,
     lookupRanked(query) {
@@ -285,14 +301,14 @@ test("a native public envelope never overrides an explicit restriction", async (
   const result = await search(request());
   assert.equal(result.profile.publicInfo, "公开");
   assert.equal(result.profile.battleInfo.visibility, "private");
-  assert.equal(result.profile.battleInfo.level, undefined);
-  assert.deepEqual(result.profile.battleInfo.mapOneInfoList, []);
+  assert.equal(result.profile.battleInfo.level, 87);
+  assert.equal(result.profile.battleInfo.mapOneInfoList.length, 1);
   assert.equal(result.histories.FLEX.historyVisibility, "unknown");
-  assert.deepEqual(result.histories.FLEX.data, []);
-  assert.deepEqual(result.histories.SOLO_DUO.data, []);
+  assert.equal(result.histories.FLEX.data.length, 1);
+  assert.equal(result.histories.SOLO_DUO.data.length, 4);
 });
 
-test("other native labels fail closed and a legacy row cannot declare the envelope public", async () => {
+test("native labels are descriptive without inheritance across scopes", async () => {
   for (const label of [null, true, "public", " 公开", "公开 ", "不公开"]) {
     const search = createDeepwardRankedLookup({
       secret,
@@ -302,7 +318,9 @@ test("other native labels fail closed and a legacy row cannot declare the envelo
         return payload;
       },
     });
-    await assert.rejects(search(request()), { code: "provider_visibility" });
+    const result = await search(request());
+    assert.equal(result.histories.FLEX.publicInfo, label);
+    assert.equal(result.histories.FLEX.data[0].championId, "103");
   }
   const legacy = createDeepwardRankedLookup({
     secret,
@@ -314,11 +332,45 @@ test("other native labels fail closed and a legacy row cannot declare the envelo
   });
   const result = await legacy(request());
   assert.equal(result.histories.FLEX.publicInfo, undefined);
-  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "row-from-legacy" }]);
+  assert.deepEqual(result.histories.FLEX.data, [{ gameId: "row-from-legacy", publicInfo: "公开", championId: 9 }]);
+});
+
+test("filter 1 projects regular non-ranked summaries without raw provider fields", async () => {
+  const payload = nativeRankedResponse(subject);
+  payload.profile.publicInfo = "私密";
+  payload.profile.data = [{
+    gameId: "general", queueId: 450, gameMode: "ARAM", gameType: "MATCHED_GAME", publicInfo: "未知",
+    championId: 22, duration: "721", scoreInfo: "1 / 3 / 9", items: [1155, 0, 1001, {}, "redact"],
+    zhuangbei7: "3340", title: "<br>redact", openId, players: [{ name: "redact" }],
+  }, { gameId: "custom", gameType: "CUSTOM_GAME" }, { gameId: "conflict", queueId: 440, queue_id: 420 }];
+  payload.histories.FLEX = null;
+  payload.histories.SOLO_DUO.data = [];
+  const result = await createDeepwardRankedLookup({ secret, lookupRanked: () => payload })(request());
+  assert.deepEqual(result.profile.data, [{
+    gameId: "general", queueId: 450, gameMode: "ARAM", gameType: "MATCHED_GAME", publicInfo: "未知",
+    championId: 22, gameTime: 721, scoreInfo: "1/3/9", zhuangbei1: 1155, zhuangbei2: 0, zhuangbei3: 1001, zhuangbei7: 3340,
+  }]);
+  assert.deepEqual(result.histories.SOLO_DUO.data, []);
+  assert.equal(result.histories.FLEX, null);
+  assert.doesNotMatch(JSON.stringify(result), /redact/);
+});
+
+test("individual cards must match their verified player and region before removing identifiers", async () => {
+  const payload = nativeRankedResponse(subject);
+  const good = { gameId: "owner-card", championId: 22, openId, areaId: 1, translateAreaId: "1" };
+  const bad = [{ openId: "other" }, { areaId: 31 }, { area: "31" }, { translateAreaId: 31 }, { areaId: true }];
+  const invalid = bad.map((patch, index) => ({ ...good, gameId: "other-" + index, ...patch }));
+  payload.profile.data = [good, ...invalid];
+  payload.histories.SOLO_DUO.data = [...invalid, good];
+  payload.histories.FLEX.data = invalid;
+  const result = await createDeepwardRankedLookup({ secret, lookupRanked: () => payload })(request());
+  assert.deepEqual(result.profile.data, [{ gameId: "owner-card", championId: 22 }]);
+  assert.deepEqual(result.histories.SOLO_DUO.data, result.profile.data);
+  assert.equal(result.histories.FLEX, null);
 });
 
 test("a wrong or missing identity in either queue fails the whole verified response", async () => {
-  for (const badIdentity of [{ openId: "different" }, { areaId: 31 }, { nameInfoNew: "Different#Ionia" }, { nameInfoNew: undefined }]) {
+  for (const badIdentity of [{ openId: "different" }, { areaId: 31 }, { translateAreaId: 31 }, { nameInfoNew: "Different#Ionia" }, { nameInfoNew: undefined }]) {
     const search = createDeepwardRankedLookup({
       secret,
       lookupRanked(query) {
@@ -331,8 +383,20 @@ test("a wrong or missing identity in either queue fails the whole verified respo
   }
 });
 
+test("invalid cards leave the rest of the profile intact and never prove a queue is empty", async () => {
+  const payload = nativeRankedResponse(subject);
+  const invalid = [null, { visibility: "public" }, { gameId: " " }, { gameId: -1 }, { gameId: "redact", gameMode: {} }];
+  payload.profile.data.unshift(...invalid);
+  payload.histories.SOLO_DUO.data = [{ gameId: "before" }, ...invalid, { gameId: "after" }];
+  payload.histories.FLEX.data = invalid;
+  const result = await createDeepwardRankedLookup({ secret, lookupRanked: () => payload })(request());
+  assert.deepEqual(result.profile.data, [{ gameId: "unfiltered-game" }]);
+  assert.deepEqual(result.histories.SOLO_DUO.data, [{ gameId: "before" }, { gameId: "after" }]);
+  assert.equal(result.histories.FLEX, null);
+});
+
 test("malformed queues do not become empty histories", async () => {
-  for (const invalid of [undefined, { gameId: "not-an-array" }, [{ visibility: "public" }]]) {
+  for (const invalid of [undefined, { gameId: "not-an-array" }]) {
     const search = createDeepwardRankedLookup({
       secret,
       lookupRanked(query) {
@@ -382,13 +446,16 @@ test("the shared listener serves the new route only when enabled", async (t) => 
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const body = JSON.stringify(subject);
-  const headers = { authorization, "content-type": "application/json" };
+  const headers = { authorization, "content-type": "application/json", "x-deepward-history-version": "2" };
   const post = { method: "POST", headers, body };
   assert.equal((await fetch(`${origin}/deepward/ranked`, post)).status, 404);
   handler = enabled;
   assert.equal((await fetch(`${origin}/game-finder/search`, post)).status, 503);
   assert.equal((await fetch(`${origin}/deepward/ranked`)).status, 405);
   assert.equal((await fetch(`${origin}/deepward/ranked`, { ...post, headers: {}, body: "bad value" })).status, 401);
+  const legacy = await fetch(`${origin}/deepward/ranked`, { ...post, headers: { authorization } });
+  assert.equal(legacy.status, 409);
+  assert.equal((await legacy.json()).code, "history_version_required");
   const response = await fetch(`${origin}/deepward/ranked`, post);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store, max-age=0");
@@ -402,7 +469,10 @@ test("visibility CLI makes only ranked reads and prints one anonymous line per l
     const filter = Number(url.searchParams.get("filter"));
     attempts.push([req.method, url.pathname, filter]);
     const ranked = nativeRankedResponse(subject);
-    if (attempts.length <= 3) ranked.profile.publicInfo = "不公开";
+    if (attempts.length <= 5) {
+      ranked.profile.publicInfo = "不公开";
+      ranked.histories.FLEX.battleInfo = null;
+    }
     ranked.histories.FLEX.data = null;
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify([null, ranked.profile, ranked.histories.SOLO_DUO, ranked.histories.FLEX][filter]));
@@ -426,10 +496,12 @@ test("visibility CLI makes only ranked reads and prints one anonymous line per l
   assert.equal(stderr, "");
   assert.doesNotMatch(stdout, /redact|Synthetic|verified-test-subject|credential|solo-1|flex-1/i);
   const events = stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
-  assert.deepEqual(events.map((event) => event.outcome), ["provider_visibility", "projected"]);
+  assert.deepEqual(events.map((event) => event.outcome), ["projected", "projected"]);
   assert.equal(events[0].profile.publicInfo, "non_public");
+  assert.equal(events[0].flex.verified, false);
+  assert.equal(events[1].flex.verified, true);
   assert.equal(events[1].flex.data, "null");
-  assert.deepEqual(attempts, [1, 2, 3, 1, 2, 3].map((filter) => ["GET", "/lzyumi/lol/info", filter]));
+  assert.deepEqual(attempts, [1, 2, 3, 3, 3, 1, 2, 3].map((filter) => ["GET", "/lzyumi/lol/info", filter]));
 });
 
 test("the Report Engine route verifies each queue and caps all upstream attempts", async (t) => {
@@ -444,8 +516,9 @@ test("the Report Engine route verifies each queue and caps all upstream attempts
       const nickname = url.searchParams.get("nickname").replaceAll("*~*~*", "#");
       const requestedOpenId = url.searchParams.get("openId");
       attempts.push({ filter, nickname, requestedOpenId });
-      const ranked = rankedResponse(subject);
+      const ranked = nativeRankedResponse(subject);
       const exact = { 1: ranked.profile, 2: ranked.histories.SOLO_DUO, 3: ranked.histories.FLEX }[filter];
+      exact.publicInfo = "未知";
       if (nickname === subject.riotId) payload = failFlex && filter === 3 ? { code: 7 } : exact;
       else if (requestedOpenId) payload = { ...exact, battleInfo: { openId, areaId: subject.areaId } };
       else payload = { code: 2 };
@@ -495,10 +568,12 @@ test("the Report Engine route verifies each queue and caps all upstream attempts
     });
   });
   const bridgeUrl = `http://127.0.0.1:${bridgePort}/deepward/ranked`;
-  const options = { method: "POST", headers: { authorization }, body: JSON.stringify(subject) };
+  const options = { method: "POST", headers: { authorization, "x-deepward-history-version": "2" }, body: JSON.stringify(subject) };
   const response = await fetch(bridgeUrl, options);
   assert.equal(response.status, 200);
   const result = await response.json();
+  assert.equal(result.profile.publicInfo, "未知");
+  assert.equal(result.profile.data[0].gameId, "unfiltered-game");
   assert.equal(result.histories.SOLO_DUO.data[0].gameId, "solo-1");
   assert.equal(result.histories.FLEX.data[0].gameId, "flex-1");
   assert.deepEqual(attempts.map(({ filter }) => filter), [1, 1, 2, 2, 2, 3, 3, 3]);
