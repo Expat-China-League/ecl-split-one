@@ -5,12 +5,12 @@ const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
 const { projectPerformance } = require("./deepward-performance.cjs");
 
 const AREAS = new Set([1, 31]);
-const NATIVE_PUBLIC_INFO = "公开";
 const VISIBILITY_FIELDS = ["visibility", "historyVisibility", "identityVisibility"];
 const RESTRICTION_FIELDS = ["hidden", "private", "isPrivate", "isHidden", "historyHidden"];
 const PRIVACY_FIELDS = [...VISIBILITY_FIELDS, ...RESTRICTION_FIELDS];
 const RANK_FIELDS = ["type", "tier", "winPoint", "wins", "losses", "total", "rate"];
 const GAME_FIELDS = ["championId", "gameCreation", "position", "isWin", "win", "titleTime"];
+const ITEM_SLOTS = Array.from({ length: 7 }, (_, index) => "zhuangbei" + (index + 1));
 const GAME_SCOPE_FIELDS = ["queueId", "queue_id", "gameType", "gameMode"];
 const WINDOW_MS = 60_000;
 const REQUESTS_PER_WINDOW = 2;
@@ -69,12 +69,11 @@ function isRestricted(flags) {
     || RESTRICTION_FIELDS.some((key) => flags[key] != null && ![false, 0, "0", "false"].includes(flags[key]));
 }
 
-function allowsDisclosure(flags, nativeScope = false) {
-  return !isRestricted(flags) && (nativeScope || [flags.visibility, flags.historyVisibility].some(saysPublic));
-}
-
-function allowsEnvelopeDisclosure(envelope, subject) {
-  return !isRestricted(envelope) && allowsDisclosure(subject, envelope.publicInfo === NATIVE_PUBLIC_INFO);
+// Metadata never grants access or establishes identity. Only a verified success reaches projection.
+function providerAnnotations(value) {
+  const metadata = pickScalars(value, [...PRIVACY_FIELDS, "publicInfo"]);
+  if (value?.publicInfo === null) metadata.publicInfo = null;
+  return metadata;
 }
 
 // The native ranked history encodes duration and K/D/A inside a localized label.
@@ -82,65 +81,78 @@ function allowsEnvelopeDisclosure(envelope, subject) {
 function rankedCard(game) {
   const fields = pickScalars(game, GAME_FIELDS);
   const title = cleanId(game.title, 256);
-  const elapsed = title.match(/用时\s*(\d{1,3})\s*分\s*(\d{1,2})\s*秒/u);
-  if (elapsed && Number(elapsed[2]) < 60) fields.gameTime = Number(elapsed[1]) * 60 + Number(elapsed[2]);
-  const score = title.match(/\(\s*(\d{1,3})\s*-\s*(\d{1,3})\s*-\s*(\d{1,3})\s*\)\s*$/);
+  const directTime = game.gameTime ?? game.duration ?? game.gameDuration;
+  const elapsed = title.match(/用时\s*(\d{1,3})\s*分(?:\s*(\d{1,2})\s*秒)?/u);
+  if (isScalar(directTime) && /^\d{1,6}$/.test(String(directTime))) fields.gameTime = Number(directTime);
+  else if (elapsed && Number(elapsed[2] ?? 0) < 60) fields.gameTime = Number(elapsed[1]) * 60 + Number(elapsed[2] ?? 0);
+  const score = cleanId(game.scoreInfo, 64).match(/^(\d{1,3})\s*\/\s*(\d{1,3})\s*\/\s*(\d{1,3})$/)
+    ?? title.match(/\(\s*(\d{1,3})\s*-\s*(\d{1,3})\s*-\s*(\d{1,3})\s*\)\s*$/);
   if (score) fields.scoreInfo = score.slice(1).join("/");
+  for (const [index, field] of ITEM_SLOTS.entries()) {
+    const id = game[field] ?? (Array.isArray(game.items) ? game.items[index] : undefined);
+    if (isScalar(id) && /^\d{1,6}$/.test(String(id))) fields[field] = Number(id);
+  }
   return fields;
 }
 
-function projectGame(game, queueId, nativeScope) {
-  const gameId = Number.isSafeInteger(game?.gameId) ? String(game.gameId) : cleanId(game?.gameId, 256);
-  if (!gameId) {
-    throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
-  }
-  const rawQueue = game?.queueId ?? game?.queue_id;
-  if ((rawQueue != null && Number(rawQueue) !== queueId)
-      || (game.gameType != null && game.gameType !== "MATCHED_GAME")
-      || (game.gameMode != null && game.gameMode !== "CLASSIC")
-      || (game.publicInfo != null && game.publicInfo !== NATIVE_PUBLIC_INFO)) return [];
-
-  const flags = readPrivacy(game);
-  const scope = pickScalars(game, GAME_SCOPE_FIELDS);
-  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? rankedCard(game) : {}) }];
+function matchesHistorySubject(game, openId, areaId) {
+  if (game?.openId != null && cleanId(game.openId, 256) !== openId) return false;
+  return [game?.areaId, game?.area, game?.translateAreaId].every((area) =>
+    area == null || area === areaId || (typeof area === "string" && /^\d+$/.test(area.trim()) && Number(area) === areaId));
 }
 
-function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAllowsDisclosure = true) {
+function projectGame(game, openId, areaId) {
+  const gameId = Number.isSafeInteger(game?.gameId) && game.gameId >= 0 ? String(game.gameId) : cleanId(game?.gameId, 256);
+  // A malformed card has no stable identity. It cannot invalidate other verified cards.
+  if (!gameId || !matchesHistorySubject(game, openId, areaId) ||
+      (game.gameMode != null && !cleanId(game.gameMode, 64))) return [];
+  const declarations = [game.queueId, game.queue_id].filter((q) => q != null);
+  if (declarations.some((q) => !isScalar(q) || !/^\d{1,6}$/.test(String(q)) || Number(q) !== Number(declarations[0]))) return [];
+  const explicit = Number(declarations[0]);
+  const ranked = explicit === 420 || explicit === 440;
+  if ((game.gameType != null && game.gameType !== "MATCHED_GAME") ||
+      (ranked && game.gameMode != null && game.gameMode !== "CLASSIC")) return [];
+  const scope = pickScalars(game, GAME_SCOPE_FIELDS);
+  return [{ gameId, ...scope, ...providerAnnotations(game), ...rankedCard(game) }];
+}
+
+function rankedEnvelopeIdentity(result, { riotId, areaId, openId }) {
   const subject = result?.battleInfo;
   const returnedId = cleanId(subject?.openId, 256);
   const returnedArea = Number(subject?.areaId ?? subject?.area ?? subject?.translateAreaId);
+  const areas = [subject?.areaId, subject?.area, subject?.translateAreaId, result?.areaId, result?.area];
   if (String(result?.code) !== "1" || riotIdKey(subject?.nameInfoNew) !== riotIdKey(riotId)
-      || !returnedId || (openId && returnedId !== openId) || returnedArea !== areaId) {
+      || !returnedId || (openId && returnedId !== openId) || returnedArea !== areaId
+      || areas.some((area) => area != null && Number(area) !== areaId)) {
     throw new GameFinderBrokerError("The provider did not verify the requested player.", { status: 409, code: "identity_mismatch" });
   }
+  return { subject, returnedId, returnedArea };
+}
+
+function projectEnvelope(result, identity, queueId) {
+  if (queueId && result === null) return null;
+  const { subject, returnedId, returnedArea } = rankedEnvelopeIdentity(result, identity);
   if (queueId && !Array.isArray(result.data)) {
     throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
   }
-  if ((Object.hasOwn(result, "publicInfo") && result.publicInfo !== NATIVE_PUBLIC_INFO)
-      || (subject.publicInfo != null && subject.publicInfo !== NATIVE_PUBLIC_INFO)) {
-    throw new GameFinderBrokerError("The provider has not confirmed public visibility.", { status: 502, code: "provider_visibility" });
-  }
-
-  const nativeScope = result.publicInfo === NATIVE_PUBLIC_INFO;
-  const envelopeFlags = { ...readPrivacy(result), ...(nativeScope ? { publicInfo: NATIVE_PUBLIC_INFO } : {}) };
-  const subjectFlags = readPrivacy(subject);
-  const canDisclose = profileAllowsDisclosure && allowsEnvelopeDisclosure(envelopeFlags, subjectFlags);
-  const rankRows = canDisclose && !queueId && Array.isArray(subject.mapOneInfoList)
+  const rankRows = !queueId && Array.isArray(subject.mapOneInfoList)
     ? subject.mapOneInfoList.slice(0, 8).map((rank) => pickScalars(rank, RANK_FIELDS))
     : [];
-  const history = canDisclose && queueId
-    ? result.data.slice(0, 20).flatMap((game) => projectGame(game, queueId, nativeScope))
+  const history = Array.isArray(result.data)
+    ? result.data.slice(0, 20).flatMap((game) => projectGame(game, returnedId, returnedArea))
     : [];
+  // Only a verified, genuinely empty queue may replace an earlier history with an empty snapshot.
+  if (queueId && result.data.length && !history.length) return null;
 
   return {
     code: 1,
-    ...envelopeFlags,
+    ...providerAnnotations(result),
     battleInfo: {
       nameInfoNew: subject.nameInfoNew.trim(),
       openId: returnedId,
       areaId: returnedArea,
-      ...subjectFlags,
-      ...(canDisclose && !queueId ? pickScalars(subject, ["level", "iconId"]) : {}),
+      ...providerAnnotations(subject),
+      ...(!queueId ? pickScalars(subject, ["level", "iconId"]) : {}),
       ...(!queueId ? { mapOneInfoList: rankRows } : {}),
     },
     data: history,
@@ -150,14 +162,13 @@ function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAll
 function projectRanked(result, query) {
   const profile = projectEnvelope(result?.profile, query);
   const identity = { ...query, openId: profile.battleInfo.openId };
-  const profileAllowsDisclosure = allowsEnvelopeDisclosure(profile, profile.battleInfo);
-  const performance = profileAllowsDisclosure && projectPerformance(result.performance);
+  const performance = projectPerformance(result.performance);
   if (performance) profile.battleInfo.performance = performance;
   return {
     profile,
     histories: {
-      SOLO_DUO: projectEnvelope(result?.histories?.SOLO_DUO, identity, 420, profileAllowsDisclosure),
-      FLEX: projectEnvelope(result?.histories?.FLEX, identity, 440, profileAllowsDisclosure),
+      SOLO_DUO: projectEnvelope(result?.histories?.SOLO_DUO, identity, 420),
+      FLEX: projectEnvelope(result?.histories?.FLEX, identity, 440),
     },
   };
 }
@@ -224,4 +235,7 @@ function createDeepwardRankedLookup({ secret, lookupRanked, onVerifiedRanked, no
   };
 }
 
-module.exports = { createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization, projectRanked };
+module.exports = {
+  createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization, projectRanked,
+  parseRankedQuery: bodyInput, rankedEnvelopeIdentity, readPrivacy, isRestricted, providerAnnotations, matchesHistorySubject,
+};

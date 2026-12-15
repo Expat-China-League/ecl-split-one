@@ -1,5 +1,6 @@
-require("dotenv").config({ path: require("path").join(__dirname, "..", ".env") });
-require("dotenv").config();
+const RANKED_VISIBILITY_CHECK = process.argv.includes("--ranked-visibility");
+require("dotenv").config({ path: require("path").join(__dirname, "..", ".env"), quiet: RANKED_VISIBILITY_CHECK });
+require("dotenv").config({ quiet: RANKED_VISIBILITY_CHECK });
 
 const fs = require("fs");
 const path = require("path");
@@ -22,7 +23,7 @@ const { startGameFinderBrokerServer } = require("./game-finder-broker-server.cjs
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
 const { createDeepwardRankedLookup, createDeepwardRequestGate, projectRanked } = require("./deepward-ranked-bridge.cjs");
 const {
-  bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs, explicitlyPrivate, matchesNativeDetailUrl,
+  bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs, matchesNativeDetailUrl,
 } = require("./deepward-ranked-detail.cjs");
 const { observeRankedPerformance } = require("./deepward-performance.cjs");
 const { processViewerRefreshJob } = require("./viewer-refresh-worker.cjs");
@@ -79,7 +80,8 @@ const LZYUMI_TIMEOUT_MS = Number(process.env.REPORT_ENGINE_LZYUMI_TIMEOUT_MS || 
 const LZYUMI_HISTORY_PAGE_TIMEOUT_MS = Math.max(45_000, LZYUMI_TIMEOUT_MS);
 const FETCH_MODE = clean(process.env.REPORT_ENGINE_FETCH_MODE || "browser").toLowerCase();
 const LZYUMI_MANUAL_LOGIN = process.argv.includes("--lzyumi-login-manual");
-const LZYUMI_PROFILE_DIR = clean(process.env.REPORT_ENGINE_LZYUMI_PROFILE_DIR) ||
+// An empty userDataDir gives the diagnostic its own disposable Playwright profile.
+const LZYUMI_PROFILE_DIR = RANKED_VISIBILITY_CHECK ? "" : clean(process.env.REPORT_ENGINE_LZYUMI_PROFILE_DIR) ||
   path.join(__dirname, ".lzyumi-browser-profile");
 const LZYUMI_WARMUP_MS = Number(process.env.REPORT_ENGINE_LZYUMI_WARMUP_MS || 2500);
 const LZYUMI_HEADLESS = LZYUMI_MANUAL_LOGIN ? false : !["0", "false", "no", "off"].includes(
@@ -94,7 +96,7 @@ const LZYUMI_LOGIN_ID = clean(process.env.REPORT_ENGINE_LZYUMI_LOGIN_ID);
 const LZYUMI_LOGIN_PASSWORD = clean(process.env.REPORT_ENGINE_LZYUMI_LOGIN_PASSWORD);
 const LZYUMI_LOGIN_TARGET = clean(process.env.REPORT_ENGINE_LZYUMI_LOGIN_TARGET) || "PC";
 const LZYUMI_TOKENSTR = clean(process.env.REPORT_ENGINE_LZYUMI_TOKENSTR);
-const DEBUG_LZYUMI = ["1", "true", "yes", "on"].includes(
+const DEBUG_LZYUMI = !RANKED_VISIBILITY_CHECK && ["1", "true", "yes", "on"].includes(
   clean(process.env.REPORT_ENGINE_DEBUG_LZYUMI).toLowerCase(),
 );
 const PROXY_URL = clean(process.env.REPORT_ENGINE_PROXY_URL);
@@ -659,14 +661,15 @@ async function lzyumiLoginWithExclusiveAccess({ warmHistoryPage = false } = {}) 
     if (new URL(page.url()).origin !== loginOrigin || !(await lzyumiBrowserSessionIsAuthenticated(page))) {
       throw new Error("Lzyumi login did not establish an authenticated browser session.");
     }
-    console.log("Lzyumi browser session authenticated.");
+    if (!RANKED_VISIBILITY_CHECK) console.log("Lzyumi browser session authenticated.");
     if (warmHistoryPage && new URL(LZYUMI_REFERER).origin === loginOrigin) {
       try {
         await warmLzyumiHistoryPage(page, LZYUMI_REFERER, LZYUMI_HISTORY_PAGE_TIMEOUT_MS);
         browserPagePromise = Promise.resolve(page);
         keepContext = true;
-        console.log("Lzyumi history page ready.");
+        if (!RANKED_VISIBILITY_CHECK) console.log("Lzyumi history page ready.");
       } catch (error) {
+        if (RANKED_VISIBILITY_CHECK) throw error;
         recordViewerRefreshFailure("history-page-warmup", error);
       }
     }
@@ -807,7 +810,7 @@ async function lzyumiFetch(url) {
     return await lzyumiFetchBrowserOnce(url);
   } catch (error) {
     if (FETCH_MODE === "browser-strict") throw error;
-    console.warn(`Browser Lzyumi fetch failed, falling back to direct fetch: ${error.message || error}`);
+    if (!RANKED_VISIBILITY_CHECK) console.warn(`Browser Lzyumi fetch failed, falling back to direct fetch: ${error.message || error}`);
     return lzyumiFetchDirect(url);
   }
 }
@@ -1262,6 +1265,7 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
       malformedRetries: LZYUMI_MALFORMED_RETRIES,
       resetBrowserSession,
       onMalformed: ({ attempt: retryAttempt, willRetry, responses: malformedResponses }) => {
+        if (RANKED_VISIBILITY_CHECK) return;
         console.warn(`[lzyumi-history] incomplete response ${JSON.stringify({
           retryAttempt,
           willRetry,
@@ -1275,6 +1279,7 @@ async function fetchRecentGamesForPlayerViaLzyumi(player, {
           : lzyumiFetch(lzyumiInfoUrl({ ...attempt, areaId, filter, allCount }));
         return request
           .then((response) => {
+            requestBudget?.observeHistory?.(filter, response);
             const history = assertLzyumiHistoryResponse(response);
             debugLzyumi("info", {
               player: riotId(player) || clean(player.displayName),
@@ -1849,6 +1854,7 @@ async function lookupViewerRefreshSnapshot(input) {
 async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
   deadline = performance.now() + 45_000,
   includePerformance = true,
+  observeHistory,
 } = {}) {
   const budget = createDiscoveryRequestBudget({ historyLimit: 8 });
   const checkDeadline = () => {
@@ -1858,13 +1864,14 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
   };
   const requestBudget = {
     checkDeadline,
+    observeHistory,
     consumeHistory() {
       checkDeadline();
       budget.consumeHistory();
     },
   };
   const performancePage = includePerformance && browserPagePromise ? await browserPagePromise.catch(() => null) : null;
-  const readPerformance = performancePage ? observeRankedPerformance(performancePage, LZYUMI_REFERER) : null;
+  const readPerformance = performancePage ? observeRankedPerformance(performancePage, LZYUMI_REFERER, areaId) : null;
   try {
     const verified = await lookupVerifiedProviderProfile({
       riotId: requestedRiotId,
@@ -1875,7 +1882,7 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
     const player = providerLookupPlayer(verified.resolvedRiotId, areaId, verified.openId);
     const histories = {};
     for (const [queue, filter] of [["SOLO_DUO", 2], ["FLEX", 3]]) {
-      // Each response must carry its own verified identity and provider privacy flags.
+      // Each populated history must independently verify the profile's exact identity.
       const source = await fetchRecentGamesForPlayerViaLzyumi(player, {
         filters: [filter],
         allCount: 20,
@@ -1884,10 +1891,8 @@ async function lookupDeepwardRanked({ riotId: requestedRiotId, areaId }, {
         lookupOrder: "open-id-then-name",
         requestBudget,
       });
-      if (!source) {
-        throw new GameFinderBrokerError("The provider queue could not be verified.", { status: 502, code: "provider_unavailable" });
-      }
-      histories[queue] = source.profile;
+      // A provider miss is not a verified empty history. Never borrow the profile's identity.
+      histories[queue] = source?.profile ?? null;
     }
     return { profile: verified.profile, histories, performance: await readPerformance?.read(verified.openId) };
   } finally {
@@ -1912,14 +1917,7 @@ async function lookupDeepwardRankedDetail({ openId, gameId, areaId }, { deadline
       recoverSession: recoverLzyumiBrowserSession,
     });
   }
-  return fetchDetailForSource({ openId, areaId }, { gameId }, {
-    beforeLzyumiRequest,
-    validateDetail(raw) {
-      // The projection independently checks the exact game and subject before accepting a privacy result.
-      if (String(raw?.code) === "1" && [raw, raw?.data].some(explicitlyPrivate)) return raw;
-      return assertLzyumiDetailResponse(raw);
-    },
-  });
+  return fetchDetailForSource({ openId, areaId }, { gameId }, { beforeLzyumiRequest });
 }
 
 async function findCustomGames({ riotId: requestedRiotId, areaId, targetDate, dayWindow }) {
@@ -2832,7 +2830,23 @@ async function main() {
   }
 }
 
+async function debugRankedVisibility() {
+  const { checkRankedVisibility, visibilityQueries } = require("./deepward-ranked-visibility.cjs");
+  const queries = visibilityQueries(process.argv.slice(2));
+  if (!LZYUMI_TOKENSTR) {
+    await lzyumiLogin({ warmHistoryPage: true });
+    if (!browserPagePromise) throw new Error("Provider session unavailable.");
+  }
+  for (const query of queries) {
+    const event = await checkRankedVisibility(query, lookupDeepwardRanked);
+    console.log(JSON.stringify(event));
+  }
+}
+
 async function dispatch() {
+  if (RANKED_VISIBILITY_CHECK) {
+    return debugRankedVisibility().finally(() => resetBrowserSession("visibility-check-complete"));
+  }
   await initializeFeatureFlagProvider();
   if (process.argv.includes("--probe-network")) return debugProbeNetwork();
   if (process.argv.includes("--lzyumi-token-status")) return debugConfiguredLzyumiTokenStatus();
@@ -2860,6 +2874,6 @@ async function dispatch() {
 }
 
 dispatch().catch((error) => {
-  console.error(error?.message || error);
+  console.error(RANKED_VISIBILITY_CHECK ? "Ranked visibility check failed. Check arguments and provider access." : error?.message || error);
   process.exitCode = 1;
 });

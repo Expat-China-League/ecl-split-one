@@ -66,7 +66,16 @@ function createGameFinderBrokerRequestHandler({
         }
         const result = await searchDeepward({
           authorization: request.headers.authorization,
-          readBody: () => readJsonBody(request),
+          readBody: () => {
+            // Older workers treat annotations as withdrawals and cannot reconcile general games.
+            // Authenticate first. Reject outdated clients before any upstream call.
+            if (request.headers["x-deepward-history-version"] !== "2") {
+              throw new GameFinderBrokerError("Update the Deepward worker.", {
+                status: 409, code: "history_version_required",
+              });
+            }
+            return readJsonBody(request);
+          },
         });
         writeJson(response, 200, result);
         return;

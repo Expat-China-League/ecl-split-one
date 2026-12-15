@@ -10,8 +10,13 @@ const careerFields = [
 ];
 
 function numericFields(source, names) {
-  return Object.fromEntries(names.filter((key) => Number.isFinite(source?.[key]) && source[key] >= 0 && source[key] <= 2147483647)
-    .map((key) => [key, source[key]]));
+  return Object.fromEntries(names.flatMap((key) => {
+    const raw = source?.[key];
+    const value = typeof raw === "string" && /^\d{1,10}(?:\.\d{1,10})?$/.test(raw.trim()) ? Number(raw) : raw;
+    if (!Number.isFinite(value) || value < 0 || value > 2147483647) return [];
+    if (!Number.isInteger(value) && !["kda", "daysRate", "highest_game_score"].includes(key)) return [];
+    return [[key, value]];
+  }));
 }
 
 function projectPerformance(value) {
@@ -26,7 +31,7 @@ function projectPerformance(value) {
 
 // The authenticated history page already requests these summaries while resolving the player.
 // Keep only results tied to that exact provider identity for the duration of one lookup.
-function observeRankedPerformance(page, referer) {
+function observeRankedPerformance(page, referer, areaId) {
   const origin = new URL(referer).origin;
   const responses = new Map();
   function observe(response) {
@@ -34,19 +39,14 @@ function observeRankedPerformance(page, referer) {
     const url = new URL(response.url());
     if (url.origin !== origin || url.pathname !== "/lzyumi/lol/info/getPlayerRecentStat") return;
     const openId = url.searchParams.get("openId");
-    if (!openId || openId.length > 256 || responses.has(openId)) return;
+    if (!openId || url.searchParams.getAll("openId").length !== 1 || openId.length > 256 || responses.has(openId)) return;
+    if (url.searchParams.getAll("areaId").some(value => Number(value) !== areaId)) return;
     const reading = response.json().then((body) => {
       const data = body?.data;
       if (String(body?.code) !== "1" || !data) return null;
-      for (const scope of [body, data, data.recentState, data.gameCareer]) {
-        // The supplemental endpoint returns 未知 even for the public profile. The
-        // verified profile controls publication and explicit restrictions always win.
-        if (scope?.publicInfo != null && scope.publicInfo !== "公开" &&
-            !(scope === body && scope.publicInfo === "未知")) return null;
-        if ([scope?.visibility, scope?.historyVisibility].some(v => v != null && v !== "public")) return null;
-        if (["private", "isPrivate", "hidden", "isHidden", "historyHidden"].some(key =>
-          scope?.[key] != null && ![false, 0, "false", "0"].includes(scope[key]))) return null;
-      }
+      if ([body, data, data.recentState, data.gameCareer].some(scope =>
+        (scope?.openId != null && scope.openId !== openId) ||
+        (scope?.areaId != null && Number(scope.areaId) !== areaId))) return null;
       return projectPerformance({ recent: data.recentState, career: data.gameCareer });
     }).catch(() => null);
     responses.set(openId, reading);

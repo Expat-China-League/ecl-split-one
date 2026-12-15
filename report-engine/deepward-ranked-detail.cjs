@@ -2,18 +2,18 @@
 
 const { createHmac } = require("node:crypto");
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
-const { createDeepwardRequestGate, deepwardAuthorization } = require("./deepward-ranked-bridge.cjs");
+const {
+  createDeepwardRequestGate, deepwardAuthorization, matchesHistorySubject, providerAnnotations,
+} = require("./deepward-ranked-bridge.cjs");
 const { classifyLzyumiDetailRoster } = require("./lzyumi-detail-roster.cjs");
 
 const areas = new Set([1, 31]);
-const queues = new Set([420, 440]);
+const GENERAL = 0;
+const rankedQueues = new Set([420, 440]);
 const visibilityFields = ["visibility", "historyVisibility"];
 const privateFields = ["hidden", "private", "isPrivate", "isHidden", "historyHidden"];
-const emptyPrivateFlags = [false, 0, "0", "false"];
 const activePrivateFlags = [true, 1, "1", "true"];
 const itemFields = Array.from({ length: 7 }, (_, index) => "zhuangbei" + (index + 1));
-const publicLabel = "公开";
-const unknownLabel = "未知";
 const nativeResponse = Symbol("native ranked detail response");
 const unavailable = () => ({ state: "unavailable" });
 
@@ -39,7 +39,8 @@ function input(body) {
   const riotId = clean(body?.riotId, 160);
   const openId = clean(body?.openId);
   const gameId = clean(body?.gameId);
-  if (!riotIdKey(riotId) || !openId || !gameId || !areas.has(body?.areaId) || !queues.has(body?.queueId) ||
+  if (!riotIdKey(riotId) || !openId || !gameId || !areas.has(body?.areaId) ||
+      (body?.queueId !== GENERAL && !rankedQueues.has(body?.queueId)) ||
       (body?.mode !== "preview" && body?.mode !== "full")) {
     throw new GameFinderBrokerError("Invalid ranked match request.", { status: 400, code: "invalid_match" });
   }
@@ -78,21 +79,19 @@ function explicitlyPrivate(value) {
     ["不公开", "私密"].includes(value?.publicInfo);
 }
 
-function blocksDisclosure(value, permitsNativeUnknown = false) {
-  return visibilityFields.some((field) => value?.[field] != null && clean(value[field]).toLowerCase() !== "public") ||
-    privateFields.some((field) => value?.[field] != null && !emptyPrivateFlags.includes(value[field])) ||
-    (value?.publicInfo != null && value.publicInfo !== publicLabel &&
-      !(permitsNativeUnknown && value.publicInfo === unknownLabel));
-}
-
-function marksPublic(value) {
-  return value?.publicInfo === publicLabel || visibilityFields.some((field) => clean(value?.[field]).toLowerCase() === "public");
-}
-
-function sameMode(data, query, native) {
-  const declaredQueues = [data.queueId, data.queue_id].filter((value) => value != null);
-  return data.gameType === "MATCHED_GAME" && (data.gameMode === "CLASSIC" || (!native && data.gameMode == null)) &&
-    (native || declaredQueues.length > 0) && declaredQueues.every((value) => numeric(value) === query.queueId);
+function sameMode(data, query, native, proof) {
+  if (data.gameType !== "MATCHED_GAME") return false;
+  const queues = [data.queueId, data.queue_id].filter((value) => value != null).map((value) => numeric(value));
+  if (queues.some((id) => id === null || id !== queues[0])) return false;
+  if (query.queueId === GENERAL) {
+    // A general-only card can declare a provider queue. Require that same queue in the detail if present.
+    if (!proof || (proof.mode && data.gameMode !== proof.mode) ||
+        (rankedQueues.has(proof.providerQueue) && data.gameMode !== "CLASSIC")) return false;
+    if (!queues.length) return native;
+    return proof.providerQueue != null ? proof.providerQueue === queues[0] : !rankedQueues.has(queues[0]);
+  }
+  return (data.gameMode === "CLASSIC" || (!native && data.gameMode == null)) &&
+    (native || queues.length > 0) && queues.every((value) => value === query.queueId);
 }
 
 function sameSubject(subject, query, data, profile = false) {
@@ -111,7 +110,7 @@ function sameScore(left, right) {
 
 function historyOutcome(game) {
   const flag = numeric(game.isWin);
-  const fromFlag = flag === 1 ? "win" : flag === 2 ? "loss" : null;
+  const fromFlag = flag === 2 ? "loss" : detailOutcome(game.isWin);
   const fromResult = detailOutcome(game.win);
   return fromFlag && fromResult && fromFlag !== fromResult ? null : fromFlag || fromResult;
 }
@@ -123,9 +122,77 @@ function detailOutcome(value) {
   return null;
 }
 
-function publicRankedEnvelope(envelope, query) {
-  return String(envelope?.code) === "1" && envelope.publicInfo === publicLabel &&
-    sameSubject(envelope.battleInfo, query, {}, true) && !blocksDisclosure(envelope) && !blocksDisclosure(envelope.battleInfo);
+function verifiedEnvelope(envelope, query) {
+  return String(envelope?.code) === "1" && sameSubject(envelope.battleInfo, query, {}, true);
+}
+
+// Native cards often provide a China-local month, day and minute without a year.
+// Compare the supplied fields only. Never infer a calendar year from the fetch time.
+function cardMinute(value) {
+  const fields = clean(value).match(/(?:^|[^\d-])(\d{1,2})-(\d{1,2})[ T]([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?![\d:])/);
+  if (!fields) return null;
+  const [, month, day, hour, minute] = fields;
+  const date = new Date(Date.UTC(2000, Number(month) - 1, Number(day)));
+  if (date.getUTCMonth() + 1 !== Number(month) || date.getUTCDate() !== Number(day)) return null;
+  return [month, day, hour, minute].map((v) => v.padStart(2, "0")).join("");
+}
+
+// If one ranked list is absent, a perfect mirror of the general list is still
+// ambiguous. One overlapping ID is common in short, valid ranked histories.
+function mirrorsGeneral(byId) {
+  if (byId.size < 2) return false;
+  const ranked = new Set();
+  for (const entries of byId.values()) {
+    const scopes = new Set(entries.map(({ scope }) => scope));
+    if (!scopes.delete(GENERAL) || !scopes.size) return false;
+    for (const scope of scopes) ranked.add(scope);
+  }
+  return ranked.size === 1;
+}
+
+// The provider can repeat a general list in both filters, including repeated rows
+// within one filter. An identical card is one proof. Conflicting cards prove nothing.
+function matchProof(entries, mirrored) {
+  const scopes = new Set(entries.map(({ scope }) => scope));
+  const inGeneral = scopes.delete(GENERAL);
+  const declarations = new Set();
+  const proof = { duration: null, playedAt: null };
+  for (const { row } of entries) {
+    if (row.gameType != null && row.gameType !== "MATCHED_GAME") return null;
+    for (const value of [row.queueId, row.queue_id]) {
+      if (value == null) continue;
+      const id = numeric(value);
+      if (id === null) return null;
+      declarations.add(id);
+    }
+    const kda = score(row.scoreInfo);
+    if (kda.kills !== null) {
+      if (proof.kda && !sameScore(kda, proof.kda)) return null;
+      proof.kda = kda;
+    }
+    proof.role ||= clean(row.position, 32);
+    const card = {
+      champion: numeric(row.championId), outcome: historyOutcome(row), mode: clean(row.gameMode, 64),
+      duration: numeric(row.gameTime), playedAt: time(row.gameCreation), localMinute: cardMinute(row.titleTime),
+    };
+    if (!card.outcome && row.isWin != null && row.win != null) return null;
+    for (const [field, value] of Object.entries(card)) {
+      if (value == null || value === "") continue;
+      if (proof[field] != null && proof[field] !== value) return null;
+      proof[field] = value;
+    }
+  }
+  if (!proof.champion || !proof.outcome || !proof.kda || Object.values(proof.kda).includes(null) || declarations.size > 1) return null;
+  const [providerQueue] = declarations;
+  const nonClassic = proof.mode && proof.mode !== "CLASSIC";
+  let queueId = GENERAL;
+  if (rankedQueues.has(providerQueue)) {
+    if (nonClassic || (!scopes.has(providerQueue) && !inGeneral)) return null;
+    if (scopes.has(providerQueue)) queueId = providerQueue;
+  } else if (providerQueue == null && scopes.size === 1 && !nonClassic && !mirrored) {
+    queueId = [...scopes][0];
+  }
+  return { ...proof, providerQueue, queueId };
 }
 
 function createDeepwardRankedMatchProofs({ now = Date.now, ttlMs = 5 * 60_000, capacity = 256 } = {}) {
@@ -136,30 +203,22 @@ function createDeepwardRankedMatchProofs({ now = Date.now, ttlMs = 5 * 60_000, c
       const key = keyOf(query);
       const subject = { ...query, openId: identifier(result?.profile?.battleInfo?.openId) };
       const matches = new Map();
-      if (subject.openId && publicRankedEnvelope(result?.profile, subject)) {
-        const seen = new Set();
-        for (const [name, queueId] of [["SOLO_DUO", 420], ["FLEX", 440]]) {
-          const history = result.histories?.[name];
-          if (!publicRankedEnvelope(history, subject) || !Array.isArray(history.data)) continue;
+      if (subject.openId && verifiedEnvelope(result?.profile, subject)) {
+        const byId = new Map();
+        for (const [history, scope] of [[result.profile, GENERAL], [result.histories?.SOLO_DUO, 420], [result.histories?.FLEX, 440]]) {
+          if (!verifiedEnvelope(history, subject) || !Array.isArray(history.data)) continue;
           for (const row of history.data.slice(0, 20)) {
-            if (!record(row)) continue;
+            if (!record(row) || !matchesHistorySubject(row, subject.openId, subject.areaId)) continue;
             const gameId = identifier(row.gameId);
             if (!gameId) continue;
-            if (seen.has(gameId)) {
-              matches.delete(gameId);
-              continue;
-            }
-            seen.add(gameId);
-            if (blocksDisclosure(row) || [row.queueId, row.queue_id].some((value) => value != null && numeric(value) !== queueId) ||
-                (row.gameMode != null && row.gameMode !== "CLASSIC") ||
-                (row.gameType != null && row.gameType !== "MATCHED_GAME")) continue;
-            const champion = numeric(row.championId);
-            const kda = score(row.scoreInfo);
-            const outcome = historyOutcome(row);
-            if (!champion || Object.values(kda).includes(null) || !outcome) continue;
-            matches.set(gameId, { queueId, champion, kda, outcome, role: clean(row.position, 32),
-              duration: numeric(row.gameTime), playedAt: time(row.gameCreation) });
+            if (!byId.has(gameId)) byId.set(gameId, []);
+            byId.get(gameId).push({ row, scope });
           }
+        }
+        const mirrored = mirrorsGeneral(byId);
+        for (const [id, entries] of byId) {
+          const proof = matchProof(entries, mirrored);
+          if (proof) matches.set(id, proof);
         }
       }
       proofs.delete(key);
@@ -201,7 +260,7 @@ function bindNativeDetailResponse(raw, responseUrl, expectedUrl, query) {
   return { [nativeResponse]: { gameId, openId, areaId }, raw };
 }
 
-function verifyNativeRoster(data, players, subject, proof) {
+function verifyRosterAgainstHistory(data, players, subject, proof) {
   if (!proof || players.length !== 10 || !Array.isArray(data.teamDetails) || data.teamDetails.length !== 2) return null;
   if (numeric(subject.detailChampionId) !== proof.champion || !sameScore(score(subject.scoreInfo), proof.kda)) return null;
   const teams = data.teamDetails.map((team) => ({ ...team, teamId: numeric(team?.teamId), win: detailOutcome(team?.win) }));
@@ -221,19 +280,22 @@ function verifyNativeRoster(data, players, subject, proof) {
 
 function rosterName(player, subject, query) {
   if (player === subject) return clean(player.nickNameStr || player.nickName, 160);
+  if (explicitlyPrivate(player)) return "";
   if (player.identityVisibility != null && clean(player.identityVisibility).toLowerCase() !== "public") return "";
   const areas = [player.translateAreaId, player.areaId, player.area];
   if (areas.some((area) => area != null && numeric(area) !== query.areaId)) return "";
   const name = clean(player.nickNameStr || player.nickName, 160);
-  return riotIdKey(name) && !/\s#/u.test(name) ? name : "";
+  return riotIdKey(name) && !/\s#|[*＊…]/u.test(name) ? name : "";
 }
 
 function projectParticipant(player, subject, query, foreignId, name, win = player.win) {
   const searched = player === subject;
+  const annotations = providerAnnotations(player);
+  if (!name) delete annotations.identityVisibility;
   return {
     openIdNow: searched ? query.openId : foreignId(query.gameId, identifier(player.openIdNow)),
     ...(name ? { nickNameStr: name } : {}),
-    ...(!searched && name && player.identityVisibility != null ? { identityVisibility: "public" } : {}),
+    ...annotations,
     ...(searched ? { translateAreaId: query.areaId } : {}),
     teamId: numeric(player.teamId),
     win,
@@ -252,7 +314,8 @@ function projectRankedDetail(response, query, foreignId, proof) {
   const native = Boolean(binding);
   const raw = binding ? response.raw : response;
   const data = record(raw?.data);
-  if (!data || String(raw.code) !== "1" || !sameMode(data, query, native) ||
+  if (!data || String(raw.code) !== "1" || !sameMode(data, query, native, proof) ||
+      [raw.areaId, raw.area, data.areaId, data.area].some((area) => area != null && numeric(area) !== query.areaId) ||
       ((!native || data.gameId != null) && identifier(data.gameId) !== query.gameId)) return unavailable();
 
   const players = Array.isArray(data.wgBattleDetailInfo) ? data.wgBattleDetailInfo : [];
@@ -260,25 +323,21 @@ function projectRankedDetail(response, query, foreignId, proof) {
   const subject = targets.length === 1 && sameSubject(targets[0], query, data) ? targets[0] : null;
   const profile = record(raw.battleInfo);
   if (profile && !sameSubject(profile, query, data, true)) return unavailable();
-  if (native && !proof) return unavailable();
-  if ([raw, data, profile, subject].some(explicitlyPrivate) && (subject || (!players.length && profile))) return { state: "withheld" };
-  const confirmsScope = [raw, data].some(marksPublic) || (native && raw.publicInfo === unknownLabel);
-  if (!subject || !confirmsScope || blocksDisclosure(raw, native) || blocksDisclosure(data) ||
-      blocksDisclosure(profile) || players.some((player) => blocksDisclosure(player))) return unavailable();
-  const verified = native ? verifyNativeRoster(data, players, subject, proof) : null;
-  if (native && !verified) return unavailable();
+  if (!subject || (native && !proof)) return unavailable();
+  const verified = proof ? verifyRosterAgainstHistory(data, players, subject, proof) : null;
+  if (proof && !verified) return unavailable();
   if (!native && (classifyLzyumiDetailRoster(raw).kind !== "standard-5v5" ||
       !data.teamDetails.every((team) => [100, 200].includes(numeric(team.teamId))) ||
       players.some((player) => !clean(player.openIdNow)))) return unavailable();
 
-  const playedAt = time(data.gameCreation ?? data.gameStartTime) ?? (native ? proof.playedAt : null);
+  const playedAt = time(data.gameCreation ?? data.gameStartTime) ?? proof?.playedAt ?? null;
   const durationFromDetail = numeric(data.gameTime ?? data.duration ?? data.gameDuration);
-  if (native && durationFromDetail !== null && proof.duration !== null && durationFromDetail !== proof.duration) return unavailable();
-  const durationSeconds = durationFromDetail ?? (native ? proof.duration : null);
+  if (durationFromDetail !== null && proof?.duration != null && durationFromDetail !== proof.duration) return unavailable();
+  const durationSeconds = durationFromDetail ?? proof?.duration ?? null;
   if (query.mode === "preview") {
     const recordedSlots = itemStats(subject);
     const items = Object.keys(recordedSlots).length ? itemFields.map((key) => recordedSlots[key] ?? 0) : [];
-    const role = clean(subject.position, 32) || (native ? proof.role : null) || null;
+    const role = clean(subject.position, 32) || proof?.role || null;
     return { state: "ready", preview: { ...score(subject.scoreInfo), items, role, durationSeconds, playedAt } };
   }
 
@@ -294,12 +353,13 @@ function projectRankedDetail(response, query, foreignId, proof) {
     state: "ready",
     detail: {
       code: 1,
+      ...providerAnnotations(raw),
       data: {
-        visibility: "public",
+        ...providerAnnotations(data),
         gameId: query.gameId,
         queueId: query.queueId,
         gameType: "MATCHED_GAME",
-        ...(data.gameMode ? { gameMode: data.gameMode } : {}),
+        ...(clean(data.gameMode, 64) ? { gameMode: clean(data.gameMode, 64) } : {}),
         gameCreation: playedAt,
         gameTime: durationSeconds,
         teamDetails: (verified?.teams ?? data.teamDetails).map((team) => ({ teamId: numeric(team.teamId), win: team.win })),
@@ -325,7 +385,7 @@ function createDeepwardRankedDetail({ secret, lookupDetail, matchProofs, lookupH
           matchProofs.remember(query, result);
           proof = matchProofs.get(query);
         }
-        if (matchProofs && !proof) return unavailable();
+        if ((matchProofs || query.queueId === GENERAL) && !proof) return unavailable();
         return projectRankedDetail(await lookupDetail(query, { deadline }), query, foreignId, proof);
       } catch (error) {
         if (error instanceof GameFinderBrokerError) throw error;
