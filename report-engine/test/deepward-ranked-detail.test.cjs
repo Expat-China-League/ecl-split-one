@@ -52,7 +52,7 @@ test("returns only the verified subject's card stats in preview mode", async () 
   });
 });
 
-test("returns a bounded full roster without foreign provider IDs or undisclosed names", async () => {
+test("returns all supplied roster names without foreign provider IDs or invented visibility flags", async () => {
   const search = createDeepwardRankedDetail({ secret, lookupDetail: async () => makeRankedDetail(), run: action });
   const result = await search(request("full"));
   const { data } = result.detail;
@@ -61,10 +61,12 @@ test("returns a bounded full roster without foreign provider IDs or undisclosed 
   assert.equal(data.wgBattleDetailInfo.length, 10);
   assert.equal(data.wgBattleDetailInfo[0].nickNameStr, input.riotId);
   assert.equal(data.wgBattleDetailInfo[1].nickNameStr, "Fixture Roster 1#EUW");
-  assert.equal(data.wgBattleDetailInfo[2].nickNameStr, undefined);
+  assert.equal(data.wgBattleDetailInfo[1].identityVisibility, "public");
+  assert.equal(data.wgBattleDetailInfo[2].identityVisibility, undefined);
+  assert.equal(data.wgBattleDetailInfo.filter((p) => p.nickNameStr).length, 10);
   assert.ok(data.wgBattleDetailInfo[1].openIdNow.startsWith("participant-"));
   assert.equal(new Set(data.wgBattleDetailInfo.map((player) => player.openIdNow)).size, 10);
-  assert.doesNotMatch(JSON.stringify(result), /fixture-foreign|redact-|Fixture Roster [2-9]/);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-foreign|redact-/);
 });
 
 test("requires exact public ranked match, queue, server, and subject before disclosure", async () => {
@@ -113,8 +115,32 @@ test("uses exact public history and a provider response URL to verify native det
   assert.equal(detail.data.queueId, input.queueId);
   assert.equal(detail.data.wgBattleDetailInfo.length, 10);
   assert.equal(detail.data.wgBattleDetailInfo[9].win, "loss");
-  assert.equal(detail.data.wgBattleDetailInfo[9].nickNameStr, undefined);
+  assert.equal(detail.data.wgBattleDetailInfo[9].nickNameStr, "Fixture Roster 9#EUW");
   assert.doesNotMatch(JSON.stringify(detail), /LoseLeaver|fixture-foreign|redact-/);
+});
+
+test("native rosters retain verified stats when individual Riot IDs are missing, restricted or ambiguous", async () => {
+  const matchProofs = createDeepwardRankedMatchProofs();
+  matchProofs.remember(input, rankedResult());
+  const lookupDetail = async () => nativeResponse({ update(response) {
+    const players = response.data.wgBattleDetailInfo;
+    players[1].identityVisibility = "private";
+    players[2].identityVisibility = "hidden";
+    delete players[3].nickNameStr;
+    players[4].nickNameStr = "no tag";
+    players[5].translateAreaId = 31;
+    players[6].nickNameStr = players[7].nickNameStr.toUpperCase();
+    players[8].nickNameStr = input.riotId;
+    delete players[9].nickNameStr;
+    players[9].nickName = "测试名字#56789";
+  } });
+  const search = createDeepwardRankedDetail({ secret, matchProofs, lookupDetail, run: action });
+  const { detail } = await search(request("full"));
+  const players = detail.data.wgBattleDetailInfo;
+  assert.equal(players.length, 10);
+  assert.deepEqual(players.map((p) => p.nickNameStr).filter(Boolean), [input.riotId, "测试名字#56789"]);
+  assert.ok(players.every((p) => p.scoreInfo === "7/2/6"));
+  assert.doesNotMatch(JSON.stringify(detail), /fixture-foreign|Fixture Roster/);
 });
 
 test("native match proof cannot bypass identity, queue or response binding", async () => {

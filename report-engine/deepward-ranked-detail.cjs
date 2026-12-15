@@ -219,16 +219,21 @@ function verifyNativeRoster(data, players, subject, proof) {
   return roster.kind === "standard-5v5" ? { teams, outcomes } : null;
 }
 
-function projectParticipant(player, subject, query, foreignId, win = player.win) {
-  const searched = player === subject;
-  const sameArea = player.translateAreaId ?? player.areaId ?? player.area;
+function rosterName(player, subject, query) {
+  if (player === subject) return clean(player.nickNameStr || player.nickName, 160);
+  if (player.identityVisibility != null && clean(player.identityVisibility).toLowerCase() !== "public") return "";
+  const areas = [player.translateAreaId, player.areaId, player.area];
+  if (areas.some((area) => area != null && numeric(area) !== query.areaId)) return "";
   const name = clean(player.nickNameStr || player.nickName, 160);
-  const publishName = searched || (clean(player.identityVisibility).toLowerCase() === "public" &&
-    (sameArea == null || numeric(sameArea) === query.areaId) && riotIdKey(name));
+  return riotIdKey(name) && !/\s#/u.test(name) ? name : "";
+}
+
+function projectParticipant(player, subject, query, foreignId, name, win = player.win) {
+  const searched = player === subject;
   return {
     openIdNow: searched ? query.openId : foreignId(query.gameId, identifier(player.openIdNow)),
-    ...(publishName ? { nickNameStr: name } : {}),
-    ...(!searched && publishName ? { identityVisibility: "public" } : {}),
+    ...(name ? { nickNameStr: name } : {}),
+    ...(!searched && name && player.identityVisibility != null ? { identityVisibility: "public" } : {}),
     ...(searched ? { translateAreaId: query.areaId } : {}),
     teamId: numeric(player.teamId),
     win,
@@ -277,6 +282,14 @@ function projectRankedDetail(response, query, foreignId, proof) {
     return { state: "ready", preview: { ...score(subject.scoreInfo), items, role, durationSeconds, playedAt } };
   }
 
+  // An ambiguous display name must not invalidate the other slots or override the verified subject.
+  const names = players.map((player) => rosterName(player, subject, query));
+  const keys = names.map(riotIdKey);
+  const roster = players.map((player, index) => {
+    const unique = keys.indexOf(keys[index]) === keys.lastIndexOf(keys[index]);
+    const name = player === subject || unique ? names[index] : "";
+    return projectParticipant(player, subject, query, foreignId, name, verified?.outcomes.get(numeric(player.teamId)));
+  });
   return {
     state: "ready",
     detail: {
@@ -290,8 +303,7 @@ function projectRankedDetail(response, query, foreignId, proof) {
         gameCreation: playedAt,
         gameTime: durationSeconds,
         teamDetails: (verified?.teams ?? data.teamDetails).map((team) => ({ teamId: numeric(team.teamId), win: team.win })),
-        wgBattleDetailInfo: players.map((player) => projectParticipant(player, subject, query, foreignId,
-          verified?.outcomes.get(numeric(player.teamId)))),
+        wgBattleDetailInfo: roster,
       },
     },
   };
