@@ -105,7 +105,7 @@ function projectGame(game, queueId, nativeScope) {
   return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? rankedCard(game) : {}) }];
 }
 
-function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAllowsDisclosure = true) {
+function rankedEnvelopeIdentity(result, { riotId, areaId, openId }) {
   const subject = result?.battleInfo;
   const returnedId = cleanId(subject?.openId, 256);
   const returnedArea = Number(subject?.areaId ?? subject?.area ?? subject?.translateAreaId);
@@ -113,6 +113,11 @@ function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAll
       || !returnedId || (openId && returnedId !== openId) || returnedArea !== areaId) {
     throw new GameFinderBrokerError("The provider did not verify the requested player.", { status: 409, code: "identity_mismatch" });
   }
+  return { subject, returnedId, returnedArea };
+}
+
+function projectEnvelope(result, identity, queueId, profileAllowsDisclosure = true) {
+  const { subject, returnedId, returnedArea } = rankedEnvelopeIdentity(result, identity);
   if (queueId && !Array.isArray(result.data)) {
     throw new GameFinderBrokerError("The provider returned malformed ranked history.", { status: 502, code: "provider_malformed" });
   }
@@ -224,4 +229,7 @@ function createDeepwardRankedLookup({ secret, lookupRanked, onVerifiedRanked, no
   };
 }
 
-module.exports = { createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization, projectRanked };
+module.exports = {
+  createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization, projectRanked,
+  parseRankedQuery: bodyInput, rankedEnvelopeIdentity, readPrivacy, isRestricted,
+};

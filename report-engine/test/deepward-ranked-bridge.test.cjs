@@ -6,6 +6,7 @@ const http = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
 const { createDeepwardRankedLookup } = require("../deepward-ranked-bridge.cjs");
+const { checkRankedVisibility, visibilityQueries } = require("../deepward-ranked-visibility.cjs");
 const { observeRankedPerformance } = require("../deepward-performance.cjs");
 const { EventEmitter } = require("node:events");
 const { createGameFinderBrokerRequestHandler } = require("../game-finder-broker-server.cjs");
@@ -59,6 +60,108 @@ function nativeRankedResponse(query) {
 function request(body = subject, auth = authorization) {
   return { authorization: auth, readBody: async () => body };
 }
+
+async function diagnose(payload) {
+  let calls = 0;
+  const event = await checkRankedVisibility(subject, async (query, { includePerformance, observeHistory }) => {
+    ++calls;
+    assert.deepEqual(query, subject);
+    assert.equal(includePerformance, false);
+    observeHistory(1, payload.profile);
+    observeHistory(2, payload.histories.SOLO_DUO);
+    observeHistory(3, payload.histories.FLEX);
+    return payload;
+  });
+  assert.equal(calls, 1);
+  assert.doesNotMatch(JSON.stringify(event), /Synthetic|verified-test-subject|redact|solo-1|flex-1|Diamond/);
+  return event;
+}
+
+test("visibility check distinguishes ambiguous, explicit and missing native markers", async () => {
+  for (const [value, label] of [["未知", "unknown"], ["不公开", "non_public"], ["私密", "private"],
+    [null, "null"], ["redact", "other"], [{ token: "redact" }, "other"]]) {
+    const payload = nativeRankedResponse(subject);
+    payload.histories.SOLO_DUO.publicInfo = value;
+    payload.histories.FLEX.data = [];
+    const event = await diagnose(payload);
+    assert.equal(event.outcome, "provider_visibility");
+    assert.equal(event.profile.publicInfo, "public");
+    assert.equal(event.solo.publicInfo, label);
+    assert.equal(event.flex.data, "empty");
+    assert.equal(event.flex.verified, true);
+  }
+  const payload = nativeRankedResponse(subject);
+  delete payload.profile.publicInfo;
+  payload.profile.battleInfo.publicInfo = null;
+  const event = await diagnose(payload);
+  assert.equal(event.profile.publicInfo, "missing");
+  assert.equal(event.profile.subjectPublicInfo, "null");
+  assert.equal(event.outcome, "projected");
+});
+
+test("verified histories can contain rows while all three visibility labels are unknown", async () => {
+  const payload = nativeRankedResponse(subject);
+  for (const envelope of [payload.profile, ...Object.values(payload.histories)]) envelope.publicInfo = "未知";
+  const event = await diagnose(payload);
+  for (const scope of [event.profile, event.solo, event.flex]) {
+    assert.equal(scope.verified, true);
+    assert.equal(scope.data, "rows");
+    assert.equal(scope.publicInfo, "unknown");
+    assert.equal(scope.subjectFlags, "missing");
+  }
+  assert.equal(event.outcome, "provider_visibility");
+  const lookup = createDeepwardRankedLookup({ secret, lookupRanked: () => payload });
+  await assert.rejects(lookup(request()), { status: 502, code: "provider_visibility" });
+});
+
+test("diagnostic reports conflicts without changing projection or disclosing data", async () => {
+  const payload = nativeRankedResponse(subject);
+  payload.profile.battleInfo.private = true;
+  payload.histories.SOLO_DUO.historyVisibility = "redact";
+  payload.histories.FLEX.battleInfo.isHidden = { text: "redact" };
+  const copy = structuredClone(payload);
+  const event = await diagnose(payload);
+  assert.equal(event.profile.subjectFlags, "explicit_restriction");
+  assert.equal(event.solo.flags, "unrecognized");
+  assert.equal(event.flex.subjectFlags, "malformed");
+  assert.equal(event.outcome, "provider_malformed");
+  assert.deepEqual(payload, copy);
+});
+
+test("a mismatched queue, server or missing subject cannot verify privacy for the player", async () => {
+  for (const patch of [{ openId: "other-player" }, { areaId: 31 }, { nameInfoNew: "Other#Tag" }, null]) {
+    const payload = nativeRankedResponse(subject);
+    payload.histories.FLEX.publicInfo = "私密";
+    payload.histories.FLEX.battleInfo = patch && { ...payload.histories.FLEX.battleInfo, ...patch };
+    const event = await diagnose(payload);
+    assert.equal(event.flex.verified, false);
+    assert.equal(event.outcome, "identity_mismatch");
+  }
+});
+
+test("visibility check keeps partial evidence and suppresses raw failures", async () => {
+  const event = await checkRankedVisibility(subject, async (_, { observeHistory }) => {
+    observeHistory(1, nativeRankedResponse(subject).profile);
+    observeHistory(2, { code: 1, battleInfo: null, publicInfo: "未知", data: null });
+    throw Object.assign(new Error("redact"), { code: "redact" });
+  });
+  assert.equal(event.solo.verified, false);
+  assert.equal(event.solo.data, "null");
+  assert.equal(event.flex, null);
+  assert.equal(event.outcome, "lookup_failed");
+  assert.doesNotMatch(JSON.stringify(event), /redact|Synthetic/);
+});
+
+test("visibility CLI accepts only one or two full identifiers and a supported server", () => {
+  const query = ["--check-player", subject.riotId];
+  const end = ["--area-id", "1", "--ranked-visibility"];
+  assert.deepEqual(visibilityQueries([...query, ...query, ...end]), [subject, subject]);
+  assert.deepEqual(visibilityQueries([...query, ...end]), [subject]);
+  for (const args of [[...query, ...query, ...query, ...end], [...query, "--probe-network", ...end],
+    [...query, "--check-player", "invalid", ...end], [...query, "--area-id", "2", end[2]]]) {
+    assert.throws(() => visibilityQueries(args));
+  }
+});
 
 test("projects native KDA, duration and verified numeric career fields without returning markup", async () => {
   const page = new EventEmitter();
@@ -290,6 +393,43 @@ test("the shared listener serves the new route only when enabled", async (t) => 
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store, max-age=0");
   assert.equal((await response.json()).profile.battleInfo.openId, openId);
+});
+
+test("visibility CLI makes only ranked reads and prints one anonymous line per lookup", async (t) => {
+  const attempts = [];
+  const provider = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const filter = Number(url.searchParams.get("filter"));
+    attempts.push([req.method, url.pathname, filter]);
+    const ranked = nativeRankedResponse(subject);
+    if (attempts.length <= 3) ranked.profile.publicInfo = "不公开";
+    ranked.histories.FLEX.data = null;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify([null, ranked.profile, ranked.histories.SOLO_DUO, ranked.histories.FLEX][filter]));
+  });
+  await new Promise((resolve, reject) => provider.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => provider.close());
+  const origin = "http://127.0.0.1:" + provider.address().port;
+  const child = spawn(process.execPath, ["worker.js", "--check-player", subject.riotId,
+    "--check-player", subject.riotId, "--area-id", "1", "--ranked-visibility"], {
+    cwd: path.resolve(__dirname, ".."), timeout: 5000,
+    env: {
+      ...process.env, ECL_SITE_URL: origin, REPORT_ENGINE_DEBUG_LZYUMI: "true", NO_PROXY: "127.0.0.1",
+      REPORT_ENGINE_LZYUMI_BASE: origin + "/lzyumi/lol",
+      REPORT_ENGINE_LZYUMI_TOKENSTR: "synthetic-provider-credential", REPORT_ENGINE_FETCH_MODE: "direct",
+    },
+  });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  assert.equal(await new Promise((resolve) => child.once("close", resolve)), 0);
+  assert.equal(stderr, "");
+  assert.doesNotMatch(stdout, /redact|Synthetic|verified-test-subject|credential|solo-1|flex-1/i);
+  const events = stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((event) => event.outcome), ["provider_visibility", "projected"]);
+  assert.equal(events[0].profile.publicInfo, "non_public");
+  assert.equal(events[1].flex.data, "null");
+  assert.deepEqual(attempts, [1, 2, 3, 1, 2, 3].map((filter) => ["GET", "/lzyumi/lol/info", filter]));
 });
 
 test("the Report Engine route verifies each queue and caps all upstream attempts", async (t) => {
