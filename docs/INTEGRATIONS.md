@@ -130,7 +130,9 @@ The ranked match detail route, `POST /deepward/ranked-detail`, is disabled witho
 
 `preview` returns only the searched player's combat score, final build, and role, plus the recorded time and duration. `full` returns two teams with public stats. Other Riot IDs are included only where the provider explicitly marks their identity as public. The broker replaces foreign provider IDs with opaque per-match values. It publishes data only when a detail response verifies the player, match, ranked queue, server and public visibility. An explicit verified privacy restriction produces a withholding result.
 
-Ranked lookups and match details share two requests per minute and a single active request, with at most one detail request per minute. Each detail lookup can start at most two upstream calls and stops starting any new call after 45 seconds. The route reuses the existing Report Engine detail adapter and never writes ECL data.
+The authenticated history page supplies numeric recent and career stats for the verified profile. Native ranked titles provide KDA and duration. The broker accepts native match data only when the response URL binds the requested player, server and game, and the public history matches the subject, champion, score and team outcome. An unknown visibility label on a supplemental endpoint alone provides no access. Explicit privacy restrictions take precedence. The broker caches bounded public match verification records for five minutes and can recheck the profile and ranked queues after a cache miss.
+
+The broker runs one Deepward request at a time, with at most two profile requests and eight match requests per minute, up to nine combined. It stops starting new upstream calls after 45 seconds. The route reads provider data without writing ECL records.
 
 ## KOOK
 
