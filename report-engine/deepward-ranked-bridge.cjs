@@ -2,6 +2,7 @@
 
 const { createHash, timingSafeEqual } = require("node:crypto");
 const { GameFinderBrokerError } = require("./game-finder-broker.cjs");
+const { projectPerformance } = require("./deepward-performance.cjs");
 
 const AREAS = new Set([1, 31]);
 const NATIVE_PUBLIC_INFO = "公开";
@@ -76,6 +77,18 @@ function allowsEnvelopeDisclosure(envelope, subject) {
   return !isRestricted(envelope) && allowsDisclosure(subject, envelope.publicInfo === NATIVE_PUBLIC_INFO);
 }
 
+// The native ranked history encodes duration and K/D/A inside a localized label.
+// Send only the parsed numbers, never the provider's HTML.
+function rankedCard(game) {
+  const fields = pickScalars(game, GAME_FIELDS);
+  const title = cleanId(game.title, 256);
+  const elapsed = title.match(/用时\s*(\d{1,3})\s*分\s*(\d{1,2})\s*秒/u);
+  if (elapsed && Number(elapsed[2]) < 60) fields.gameTime = Number(elapsed[1]) * 60 + Number(elapsed[2]);
+  const score = title.match(/\(\s*(\d{1,3})\s*-\s*(\d{1,3})\s*-\s*(\d{1,3})\s*\)\s*$/);
+  if (score) fields.scoreInfo = score.slice(1).join("/");
+  return fields;
+}
+
 function projectGame(game, queueId, nativeScope) {
   const gameId = Number.isSafeInteger(game?.gameId) ? String(game.gameId) : cleanId(game?.gameId, 256);
   if (!gameId) {
@@ -89,7 +102,7 @@ function projectGame(game, queueId, nativeScope) {
 
   const flags = readPrivacy(game);
   const scope = pickScalars(game, GAME_SCOPE_FIELDS);
-  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? pickScalars(game, GAME_FIELDS) : {}) }];
+  return [{ gameId, ...scope, ...flags, ...(allowsDisclosure(flags, nativeScope) ? rankedCard(game) : {}) }];
 }
 
 function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAllowsDisclosure = true) {
@@ -127,7 +140,7 @@ function projectEnvelope(result, { riotId, areaId, openId }, queueId, profileAll
       openId: returnedId,
       areaId: returnedArea,
       ...subjectFlags,
-      ...(canDisclose && !queueId ? pickScalars(subject, ["level"]) : {}),
+      ...(canDisclose && !queueId ? pickScalars(subject, ["level", "iconId"]) : {}),
       ...(!queueId ? { mapOneInfoList: rankRows } : {}),
     },
     data: history,
@@ -138,6 +151,8 @@ function projectRanked(result, query) {
   const profile = projectEnvelope(result?.profile, query);
   const identity = { ...query, openId: profile.battleInfo.openId };
   const profileAllowsDisclosure = allowsEnvelopeDisclosure(profile, profile.battleInfo);
+  const performance = profileAllowsDisclosure && projectPerformance(result.performance);
+  if (performance) profile.battleInfo.performance = performance;
   return {
     profile,
     histories: {
@@ -147,41 +162,66 @@ function projectRanked(result, query) {
   };
 }
 
-function createDeepwardRankedLookup({ secret, lookupRanked, now = Date.now }) {
-  if (!secret || typeof lookupRanked !== "function") throw new TypeError("Deepward ranked lookup requires a secret and provider adapter.");
-  const expectedDigest = digest(secret);
-  let windowStart = 0;
+function createDeepwardRequestGate(now = Date.now, detailLimit = 1) {
+  let windowStart = null;
   let windowRequests = 0;
+  let windowDetails = 0;
   let inFlight = false;
 
-  return async function searchDeepwardRanked({ authorization, readBody }) {
-    const token = typeof authorization === "string" ? /^Bearer ([^\s]+)$/i.exec(authorization)?.[1] : undefined;
-    if (!token || !timingSafeEqual(expectedDigest, digest(token))) {
-      throw new GameFinderBrokerError("Unauthorized.", { status: 401, code: "unauthorized" });
-    }
-    const query = bodyInput(await readBody());
+  return async function runDeepwardRequest(kind, operation) {
     const time = now();
-    if (time - windowStart >= WINDOW_MS) {
+    if (windowStart === null || time - windowStart >= WINDOW_MS) {
       windowStart = time;
       windowRequests = 0;
+      windowDetails = 0;
     }
-    if (inFlight || windowRequests >= REQUESTS_PER_WINDOW) {
+    const exhausted = windowRequests >= REQUESTS_PER_WINDOW + detailLimit - 1 ||
+      (kind === "detail" ? windowDetails >= detailLimit : windowRequests - windowDetails >= REQUESTS_PER_WINDOW);
+    if (inFlight || exhausted) {
       throw new GameFinderBrokerError("Too many requests.", {
-        status: 429, code: "rate_limited",
-        retryAfterSeconds: windowRequests >= REQUESTS_PER_WINDOW ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
+        status: 429,
+        code: "rate_limited",
+        retryAfterSeconds: exhausted ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
       });
     }
     windowRequests += 1;
+    if (kind === "detail") windowDetails += 1;
     inFlight = true;
     try {
-      return projectRanked(await lookupRanked(query), query);
-    } catch (error) {
-      if (error instanceof GameFinderBrokerError) throw error;
-      throw new GameFinderBrokerError("The ranked lookup is temporarily unavailable.", { status: 502, code: "provider_unavailable" });
+      return await operation();
     } finally {
       inFlight = false;
     }
   };
 }
 
-module.exports = { createDeepwardRankedLookup };
+function deepwardAuthorization(secret) {
+  const expectedDigest = digest(secret);
+  return function requireAuthorization(authorization) {
+    const token = typeof authorization === "string" ? /^Bearer ([^\s]+)$/i.exec(authorization)?.[1] : undefined;
+    if (!token || !timingSafeEqual(expectedDigest, digest(token))) {
+      throw new GameFinderBrokerError("Unauthorized.", { status: 401, code: "unauthorized" });
+    }
+  };
+}
+
+function createDeepwardRankedLookup({ secret, lookupRanked, onVerifiedRanked, now = Date.now, run = createDeepwardRequestGate(now) }) {
+  if (!secret || typeof lookupRanked !== "function") throw new TypeError("Deepward ranked lookup requires a secret and provider adapter.");
+  const requireAuthorization = deepwardAuthorization(secret);
+  return async function searchDeepwardRanked({ authorization, readBody }) {
+    requireAuthorization(authorization);
+    const query = bodyInput(await readBody());
+    return run("ranked", async () => {
+      try {
+        const result = projectRanked(await lookupRanked(query), query);
+        onVerifiedRanked?.(query, result);
+        return result;
+      } catch (error) {
+        if (error instanceof GameFinderBrokerError) throw error;
+        throw new GameFinderBrokerError("The ranked lookup is temporarily unavailable.", { status: 502, code: "provider_unavailable" });
+      }
+    });
+  };
+}
+
+module.exports = { createDeepwardRankedLookup, createDeepwardRequestGate, deepwardAuthorization, projectRanked };

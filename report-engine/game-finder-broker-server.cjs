@@ -43,16 +43,28 @@ function writeJson(response, status, body, retryAfterSeconds = 0) {
   response.end(payload);
 }
 
-function createGameFinderBrokerRequestHandler({ isEnabled = () => true, searchDeepwardRanked, ...options }) {
-  const searchCustomGames = options.secret || !searchDeepwardRanked ? createGameFinderBroker(options) : null;
+function createGameFinderBrokerRequestHandler({
+  isEnabled = () => true,
+  searchDeepwardRanked,
+  searchDeepwardDetail,
+  ...options
+}) {
+  const deepwardRoutes = new Map([
+    ["/deepward/ranked", searchDeepwardRanked],
+    ["/deepward/ranked-detail", searchDeepwardDetail],
+  ]);
+  const searchCustomGames = options.secret || (!searchDeepwardRanked && !searchDeepwardDetail)
+    ? createGameFinderBroker(options)
+    : null;
   return async function gameFinderBrokerRequestHandler(request, response) {
     try {
-      if (request.url === "/deepward/ranked" && searchDeepwardRanked) {
+      const searchDeepward = deepwardRoutes.get(request.url);
+      if (searchDeepward) {
         if (request.method !== "POST") {
           writeJson(response, 405, { code: "method_not_allowed", message: "Method not allowed." });
           return;
         }
-        const result = await searchDeepwardRanked({
+        const result = await searchDeepward({
           authorization: request.headers.authorization,
           readBody: () => readJsonBody(request),
         });

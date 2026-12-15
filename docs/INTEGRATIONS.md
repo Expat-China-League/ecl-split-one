@@ -124,6 +124,16 @@ An independent `REPORT_ENGINE_DEEPWARD_RANKED_SECRET` enables `POST /deepward/ra
 
 The lookup reuses the configured Lzyumi session for a profile and the two ranked histories. Each request can start at most eight upstream history calls, with no new call after 45 seconds. Each returned envelope must identify the same subject and server. The official VIP client labels a public envelope with `publicInfo: "公开"`. The bridge preserves that label on its original envelope and forwards only allowlisted ranked summaries for unrestricted rows. Other response formats require explicit public indicators on the subject and each row. The route never writes ECL data or returns provider session credentials.
 
+### Temporary Deepward ranked match detail
+
+The ranked match detail route, `POST /deepward/ranked-detail`, is disabled without `REPORT_ENGINE_DEEPWARD_DETAIL_SECRET`. Set it only for an approved Deepward worker. Use a different credential from the ranked history and Game Finder routes. The worker sends the full Riot ID, server, provider player and game IDs, ranked queue, and the requested mode. It must select a match already tied to that player in verified ranked history.
+
+`preview` returns only the searched player's combat score, final build, and role, plus the recorded time and duration. `full` returns two teams with public stats. Other Riot IDs are included only where the provider explicitly marks their identity as public. The broker replaces foreign provider IDs with opaque per-match values. It publishes data only when a detail response verifies the player, match, ranked queue, server and public visibility. An explicit verified privacy restriction produces a withholding result.
+
+The authenticated history page supplies numeric recent and career stats for the verified profile. Native ranked titles provide KDA and duration. The broker accepts native match data only when the response URL binds the requested player, server and game, and the public history matches the subject, champion, score and team outcome. An unknown visibility label on a supplemental endpoint alone provides no access. Explicit privacy restrictions take precedence. The broker caches bounded public match verification records for five minutes and can recheck the profile and ranked queues after a cache miss.
+
+The broker runs one Deepward request at a time, with at most two profile requests and eight match requests per minute, up to nine combined. It stops starting new upstream calls after 45 seconds. The route reads provider data without writing ECL records.
+
 ## KOOK
 
 ### Owner profile refresh through Report Engine

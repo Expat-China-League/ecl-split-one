@@ -6,6 +6,8 @@ const http = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
 const { createDeepwardRankedLookup } = require("../deepward-ranked-bridge.cjs");
+const { observeRankedPerformance } = require("../deepward-performance.cjs");
+const { EventEmitter } = require("node:events");
 const { createGameFinderBrokerRequestHandler } = require("../game-finder-broker-server.cjs");
 
 const secret = "synthetic-deepward-secret";
@@ -57,6 +59,42 @@ function nativeRankedResponse(query) {
 function request(body = subject, auth = authorization) {
   return { authorization: auth, readBody: async () => body };
 }
+
+test("projects native KDA, duration and verified numeric career fields without returning markup", async () => {
+  const page = new EventEmitter();
+  const origin = "https://provider.example";
+  const watch = observeRankedPerformance(page, origin + "/vippc.html");
+  const reply = (subjectId, fields) => page.emit("response", {
+    ok: () => true, request: () => ({ method: () => "GET" }),
+    url: () => origin + "/lzyumi/lol/info/getPlayerRecentStat?openId=" + subjectId,
+    json: async () => ({ code: 1, publicInfo: "未知", data: { recentState: fields, gameCareer: { total_kills: 17 } } }),
+  });
+  reply("other", { kda: 7 });
+  reply("hidden", { kda: 4, private: true });
+  assert.equal(await watch.read(openId), null);
+  assert.equal(await watch.read("hidden"), null);
+  reply(openId, { kda: 2.7, kill_30days: 0, last_game_id: 1000, unknown: "redact" });
+  const payload = nativeRankedResponse(subject);
+  payload.profile.battleInfo.iconId = 12;
+  payload.performance = await watch.read(openId);
+  watch.close();
+  assert.equal(page.listenerCount("response"), 0);
+  const [game, hidden] = payload.histories.SOLO_DUO.data;
+  game.title = "单双(英雄联盟)- 用时23分4秒<br>10.00(5-2-8)";
+  hidden.title = game.title;
+  const lookup = createDeepwardRankedLookup({ secret, lookupRanked: () => payload });
+  const projected = await lookup(request());
+  assert.equal(projected.histories.SOLO_DUO.data[0].scoreInfo, "5/2/8");
+  assert.equal(projected.histories.SOLO_DUO.data[0].gameTime, 1384);
+  assert.equal(projected.histories.SOLO_DUO.data[1].scoreInfo, undefined);
+  assert.equal(projected.profile.battleInfo.iconId, 12);
+  assert.deepEqual(projected.profile.battleInfo.performance, {
+    recent: { kda: 2.7, kill_30days: 0 }, career: { total_kills: 17 },
+  });
+  assert.doesNotMatch(JSON.stringify(projected), /<br>|last_game_id|redact/);
+  payload.profile.battleInfo.hidden = true;
+  assert.equal((await lookup(request())).profile.battleInfo.performance, undefined);
+});
 
 test("returns only independently verified ranked fields and provider-supplied visibility", async () => {
   const search = createDeepwardRankedLookup({ secret, lookupRanked: rankedResponse });
