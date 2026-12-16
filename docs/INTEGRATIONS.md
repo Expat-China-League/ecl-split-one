@@ -69,6 +69,8 @@ Viewer requests use a dedicated durable queue/ledger with one active request per
 
 `GET|POST /api/jobs/lzyumi-viewer-refresh` accepts only the established report-engine secret. Claim rechecks the target and snapshot freshness, terminalizes stale leases without retry, and returns the exact stored identity plus one opaque lease only to the trusted worker. The worker performs the bounded provider lookup and returns a minimized profile/Solo/Flex/optional-recent projection or one allowlisted terminal code; it never returns raw errors. Finalize verifies the lease hash, locks and reloads the target, rejects an identity edit or newer snapshot, repeats provider identity/shape validation, and commits snapshot replacement plus `COMPLETED/SNAPSHOT_REPLACED` in one transaction. Repeating a terminal finalization with the same token is idempotent; a wrong or expired token cannot write. Flag activation, isolated preview, and production canary remain separate release boundaries.
 
+Viewer claim and successful finalization lock both profiles in ID order and recheck the original requester's active status, verification and KOOK link. Loss of eligibility cancels the job as `CANCELLED/TARGET_INELIGIBLE` without changing the snapshot or removing the request from the cooldown ledger. Rejoining an existing job does not transfer responsibility for that request. An in-flight read may already have occurred when access changes. Owner jobs retain the owner eligibility rules.
+
 #### Remaining refresh ownership and retention
 
 - Owner permit-backed browser refresh is the primary ordinary Hub path. The flag-off implicit owner browser flow remains its rollback.
@@ -226,6 +228,26 @@ Any result/LP correction, merge, backfill, season reset, or tournament release c
 The permanent manual ranked-inhouse import contract is `/api/jobs/manual-inhouse-import`. It accepts only a private reviewed Lzyumi manifest through the report-engine/job credential. `preflight` is read-only and returns a database-bound fingerprint; `apply` is production-only, rechecks that fingerprint under the ranked advisory lock, and atomically inserts only missing ranked games while replaying affected current-season LP. Unregistered fillers require explicit owner approval and are excluded rather than provisioned. A complete symmetric 3v3 or 4v4 is not partial evidence and cannot use that override; both manifest preparation and the server definition reject it. Notifications are always off. Operational steps live in `docs/RUNBOOK.md`.
 
 Lzyumi match history exposes an opaque provider game ID rather than the numeric League Game ID. For an administrator-reviewed tournament recovery, that opaque value may be used as the private external-game identity when the numeric ID is unavailable. It must never be presented as a numeric League ID or exposed in the public tournament response; approval still checks it against tournament, ranked-report, legacy-game, and inhouse-session identities.
+
+## Optional verified player reads
+
+All selectors are server-side and default to the existing paths. Keep them off until the deployment has a reviewed player binding, service credentials, and evidence of equivalent coverage for that workflow. The new reader supports already linked accounts on servers 1 and 31. It cannot identify a new account, supply recent aggregate stats, discover custom games, or approve a report.
+
+| Setting | Scope and behavior |
+| --- | --- |
+| `ECL_FACTS_WORKER_ROLE` | `combined` preserves the existing worker. `reports-only` keeps report polling and configured brokers on the current owner and skips profile refresh claims. `verified-refresh` claims only enabled profile refresh jobs and never starts a browser or a broker. The usual ECL job credential and refresh flags still apply. |
+| `ECL_FACTS_SCHEDULED_SOURCE` | `legacy` keeps the current account and scheduled refresh path. `verified` selects server-side reads for that path with a 30-second budget. |
+| `ECL_FACTS_COMPATIBILITY` | `legacy` preserves remaining reads. `isolated` is a negative rehearsal that returns unavailable for unsupported web reads, including account binding, browser lookup, signing, custom match discovery and missing report evidence. It does not disable independent worker or administrative write paths. |
+
+Provide `ECL_FACTS_ORIGIN` (an HTTPS origin), `ECL_FACTS_TOKEN` (a dedicated bearer credential), and `ECL_FACTS_BINDINGS` only to the verified reader. The binding map is a JSON object keyed by lowercase hex SHA-256 of UTF-8 `JSON.stringify([profileId, chinaServerId, openId])` with a numeric server ID. Values are opaque service player IDs. The digest indexes an independently reviewed link. A matching name alone cannot establish that link. Never expose these settings to the browser. HTTP loopback is limited to nonproduction tests.
+
+Pin the approved source and transport with `ECL_FACTS_SOURCE` and `ECL_FACTS_TRANSPORT`. The default `synthetic` and `fixture` pair works only in the in-memory reader with `NODE_ENV` explicitly set to `test` or `development`. Scheduled writes and the dedicated worker reject fixture configuration in every environment. The dedicated worker requires an explicit `ECL_SITE_URL` HTTPS origin with no trailing slash and refuses redirects. Keep job credentials and data stores separate per environment.
+
+Each section must match both pins and carry a fresh classification and an observation less than five minutes old, with no future timestamps. ECL rechecks the oldest observation age when finalizing a worker job.
+
+The reader checks the bound player, server, full name and tag, fresh profile, both ranks and both history windows. It displays at most 20 cards per queue and records the oldest section observation. Recent aggregates are explicitly unavailable on this projection. Missing evidence, an expired lease, or an identity or version conflict prevents replacement. There is no automatic retry through the old source. ECL retains claim, authorization, write and replay checks.
+
+For a rehearsal, drain refresh claims on the combined worker, switch that owner to `reports-only`, then start one `verified-refresh` worker. Leave custom reports and brokers on their existing owner. Exercise the scheduled selector separately. To roll back, stop verified claims, drain or expire outstanding leases, restore `combined` on the original owner, and restore each changed web selector to `legacy`. Never turn ranked cards into custom report evidence.
 
 ## Report engine
 

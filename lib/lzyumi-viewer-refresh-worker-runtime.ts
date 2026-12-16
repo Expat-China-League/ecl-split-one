@@ -14,7 +14,10 @@ import {
   replaceLzyumiSnapshotIfCurrent,
   type LzyumiSnapshotWriteTarget,
 } from "@/lib/lzyumi-snapshot-write";
-import { LzyumiViewerRefreshConfigurationError } from "@/lib/lzyumi-viewer-refresh-runtime";
+import {
+  eligibleViewerRequester,
+  LzyumiViewerRefreshConfigurationError,
+} from "@/lib/lzyumi-viewer-refresh-runtime";
 
 type ViewerRefreshEnvironment = Readonly<Record<string, string | undefined>>;
 
@@ -52,6 +55,7 @@ export type LzyumiViewerRefreshExpectedTarget =
   LzyumiViewerRefreshClaim["target"];
 
 export type LzyumiViewerRefreshSnapshotInput = {
+  observedAt?: string;
   profileResponse: unknown;
   soloResponse: unknown;
   flexResponse: unknown;
@@ -82,12 +86,11 @@ export type LzyumiViewerRefreshFinalization = {
 
 type PendingJobRow = {
   id: string;
+  requester_profile_id: string;
   target_profile_id: string;
 };
 
-type FinalizeJobRow = {
-  id: string;
-  target_profile_id: string;
+type FinalizeJobRow = PendingJobRow & {
   status: "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED" | "SKIPPED" | "CANCELLED";
   lease_token_hash: string | null;
   lease_expires_at: Date | null;
@@ -203,20 +206,34 @@ export function isLzyumiViewerRefreshWorkerEnabled(
   });
 }
 
-async function lockTarget(
+async function lockRefreshProfiles(
   transaction: Prisma.TransactionClient,
-  targetProfileId: string,
+  job: PendingJobRow,
 ) {
-  await transaction.$queryRaw(Prisma.sql`
-    SELECT id
+  const { target_profile_id: targetId, requester_profile_id: requesterId } = job;
+  // Lock in stable order, including when two profiles request each other.
+  // The original requester remains responsible for deduplicated viewer work.
+  const rows = await transaction.$queryRaw<Array<{
+    id: string;
+    accountStatus: string;
+    verificationStatus: string;
+    kookId: string | null;
+  }>>(Prisma.sql`
+    SELECT id, "accountStatus"::text AS "accountStatus",
+      "verificationStatus"::text AS "verificationStatus", "kookId"
     FROM public."AccountProfile"
-    WHERE id = ${targetProfileId}
+    WHERE id IN (${targetId}, ${requesterId})
+    ORDER BY id
     FOR UPDATE
   `);
-  return transaction.accountProfile.findUnique({
-    where: { id: targetProfileId },
+  if (requesterId !== targetId && !eligibleViewerRequester(rows.find(row => row.id === requesterId))) {
+    return { revoked: true, target: null };
+  }
+  const target = await transaction.accountProfile.findUnique({
+    where: { id: targetId },
     select: targetSelect,
   });
+  return { revoked: false, target };
 }
 
 async function terminalizeJob(
@@ -301,7 +318,7 @@ export async function claimNextLzyumiViewerRefreshJob({
 
     for (;;) {
       const rows = await transaction.$queryRaw<PendingJobRow[]>(Prisma.sql`
-        SELECT id, target_profile_id
+        SELECT id, requester_profile_id, target_profile_id
         FROM public.lzyumi_viewer_refresh_jobs
         WHERE status = 'PENDING'::public."LzyumiViewerRefreshJobStatus"
           AND attempt_count = 0
@@ -316,7 +333,11 @@ export async function claimNextLzyumiViewerRefreshJob({
       const job = rows[0];
       if (!job) return null;
 
-      const target = await lockTarget(transaction, job.target_profile_id);
+      const { target, revoked } = await lockRefreshProfiles(transaction, job);
+      if (revoked) {
+        await terminalizeJob(transaction, job.id, "CANCELLED", "TARGET_INELIGIBLE", now);
+        continue;
+      }
       if (!eligibleTarget(target)) {
         await terminalizeJob(
           transaction,
@@ -430,6 +451,7 @@ async function readFinalizeJob(
   const rows = await transaction.$queryRaw<FinalizeJobRow[]>(Prisma.sql`
     SELECT
       id,
+      requester_profile_id,
       target_profile_id,
       status,
       lease_token_hash,
@@ -494,7 +516,16 @@ export async function finalizeLzyumiViewerRefreshJob({
     }
 
     const expected = expectedWriteTarget(input.outcome.expectedTarget);
-    const target = await lockTarget(transaction, job.target_profile_id);
+    const { target, revoked } = await lockRefreshProfiles(transaction, job);
+    if (revoked) {
+      await terminalizeJob(transaction, job.id, "CANCELLED", "TARGET_INELIGIBLE", now);
+      return {
+        status: "CANCELLED",
+        terminalCode: "TARGET_INELIGIBLE",
+        targetProfileId: job.target_profile_id,
+        replayed: false,
+      };
+    }
     if (!eligibleTarget(target)) {
       await terminalizeJob(transaction, job.id, "SKIPPED", "TARGET_INELIGIBLE", now);
       return {
@@ -554,6 +585,18 @@ export async function finalizeLzyumiViewerRefreshJob({
     }
 
     const snapshot = input.outcome.snapshot;
+    const observed = snapshot.observedAt === undefined ? now : new Date(snapshot.observedAt);
+    if (!Number.isFinite(observed.getTime()) || observed > now
+      || now.getTime() - observed.getTime() >= 5 * 60 * 1000
+      || (current.lzyumiLastLookupAt && observed <= current.lzyumiLastLookupAt)) {
+      await terminalizeJob(transaction, job.id, "SKIPPED", "SNAPSHOT_SUPERSEDED", now);
+      return {
+        status: "SKIPPED",
+        terminalCode: "SNAPSHOT_SUPERSEDED",
+        targetProfileId: job.target_profile_id,
+        replayed: false,
+      };
+    }
     const refresh = resolveLzyumiSnapshotRefresh(
       {
         rawProfile: target!.lzyumiRawProfile,
@@ -573,7 +616,7 @@ export async function finalizeLzyumiViewerRefreshJob({
         riotTag: target!.riotTag,
         areaId: target!.chinaServerId!,
         existingOpenId: target!.openId,
-        fetchedAt: now,
+        fetchedAt: observed,
       },
     );
     if (refresh.status === "rejected") {
@@ -610,8 +653,8 @@ export async function finalizeLzyumiViewerRefreshJob({
       target: current,
       data: {
         openId: refresh.identity.openId,
-        lzyumiVerifiedAt: now,
-        lzyumiLastLookupAt: now,
+        lzyumiVerifiedAt: observed,
+        lzyumiLastLookupAt: observed,
         lzyumiRawProfile: refresh.rawProfile as Prisma.InputJsonValue,
         lzyumiRecentStat: refresh.recentStat
           ? (refresh.recentStat as Prisma.InputJsonValue)

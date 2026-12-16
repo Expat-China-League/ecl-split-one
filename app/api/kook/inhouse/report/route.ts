@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { revalidatePath } from "next/cache";
 import type { Prisma } from "@prisma/client";
 import { calculateLpChange, chinaDayBounds } from "@/lib/elo";
@@ -345,6 +346,7 @@ export async function POST(request: Request) {
     // Fetch detail if not provided or incomplete
     const detailPlayers = detail.data?.wgBattleDetailInfo;
     if (!detailPlayers || detailPlayers.length === 0) {
+      if (!allowsCompatibilityRead()) return unsupportedRead();
       const freshDetail = await fetchLzyumiMatchDetail({
         openId,
         gameId,
@@ -364,6 +366,7 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+    if (!allowsCompatibilityRead()) return unsupportedRead();
     const latest = await fetchLatestLzyumiMatch({
       riotName: reporterProfile.riotName,
       areaId: server.id,

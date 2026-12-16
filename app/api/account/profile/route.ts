@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAccountFromRequest } from "@/lib/account-auth";
@@ -334,6 +335,7 @@ export async function POST(request: Request) {
     select: lzyumiSnapshotWriteTargetSelect,
   });
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const identity = await resolveLzyumiIdentity(normalizedBody);
   let lzyumi;
 
@@ -551,6 +553,7 @@ export async function PATCH(request: Request) {
         ...body,
       }
     : body;
+  if (shouldResolveLzyumi && !allowsCompatibilityRead()) return unsupportedRead();
   const identity = shouldResolveLzyumi ? await resolveLzyumiIdentity(mergedForLookup) : null;
   let lzyumi: ReturnType<typeof lzyumiData> | null = null;
 

@@ -566,6 +566,11 @@ type WorkerJob = {
 };
 
 class ViewerWorkerFakeDatabase {
+  viewer = {
+    id: viewerOneId, accountStatus: "ACTIVE", verificationStatus: "VERIFIED",
+    kookId: "fixture-link" as string | null,
+  };
+  viewerMissing = false;
   readonly profile = {
     id: targetId,
     accountStatus: "ACTIVE",
@@ -626,12 +631,15 @@ class ViewerWorkerFakeDatabase {
         const text = sqlText(query);
         const values = query.values ?? [];
         if (text.includes("FROM public.\"AccountProfile\"")) {
-          return values[0] === this.profile.id ? [{ id: this.profile.id }] : [];
+          assert.match(text, /ORDER BY id\s+FOR UPDATE/);
+          return [this.profile, ...(this.viewerMissing ? [] : [this.viewer])]
+            .filter(profile => values.includes(profile.id));
         }
         if (text.includes("lease_token_hash")) {
           const job = this.jobs.find((candidate) => candidate.id === values[0]);
           return job ? [{
             id: job.id,
+            requester_profile_id: job.ownerRequested ? job.targetProfileId : this.viewer.id,
             target_profile_id: job.targetProfileId,
             status: job.status,
             lease_token_hash: job.leaseTokenHash,
@@ -652,7 +660,12 @@ class ViewerWorkerFakeDatabase {
               (candidate.ownerRequested ? allowOwnerJobs : allowViewerJobs))
             .sort((left, right) => Number(Boolean(right.ownerRequested)) - Number(Boolean(left.ownerRequested)) ||
               left.requestedAt.getTime() - right.requestedAt.getTime())[0];
-          return job ? [{ id: job.id, target_profile_id: job.targetProfileId }] : [];
+          assert.match(text, /SELECT id, requester_profile_id, target_profile_id/);
+          return job ? [{
+            id: job.id,
+            requester_profile_id: job.ownerRequested ? job.targetProfileId : this.viewer.id,
+            target_profile_id: job.targetProfileId,
+          }] : [];
         }
         throw new Error(`Unhandled worker fake query: ${text}`);
       },
@@ -791,6 +804,76 @@ test("worker claim is single-attempt and success atomically replaces the snapsho
   });
   assert.equal(replay.replayed, true);
   assert.equal(replay.terminalCode, "SNAPSHOT_REPLACED");
+});
+
+test("a verified refresh uses the oldest source observation and rejects impossible or regressing clocks", async () => {
+  for (const observedAt of [
+    "2026-12-02T23:56:01Z", "2026-12-02T23:56:00Z", "2026-12-02T20:00:00Z",
+    "2026-12-03T00:02:00Z", "invalid", "2026-11-29T00:00:00Z",
+  ]) {
+    const database = new ViewerWorkerFakeDatabase();
+    const prior = new Date("2026-11-30T00:00:00Z");
+    database.profile.lzyumiLastLookupAt = prior;
+    const claim = await claimNextLzyumiViewerRefreshJob({
+      now, leaseMs: 5 * minute, maxConcurrentJobs: 1, database: database as never,
+    });
+    assert.ok(claim);
+    const result = await finalizeLzyumiViewerRefreshJob({
+      now: new Date(now.getTime() + minute), database: database as never,
+      input: { jobId: claim.id, leaseToken: claim.leaseToken, outcome: {
+        status: "SUCCEEDED", expectedTarget: claim.target, snapshot: { ...viewerWorkerSnapshot(), observedAt },
+      } },
+    });
+    const accepted = observedAt === "2026-12-02T23:56:01Z";
+    assert.equal(result.terminalCode, accepted ? "SNAPSHOT_REPLACED" : "SNAPSHOT_SUPERSEDED");
+    assert.equal(database.profile.lzyumiLastLookupAt?.valueOf(), accepted ? Date.parse(observedAt) : prior.valueOf());
+  }
+});
+
+test("revocation before claim or before commit cancels viewer work without changing quota history", async () => {
+  const revocations: Array<(db: ViewerWorkerFakeDatabase) => void> = [
+    db => { db.viewer.accountStatus = "SUSPENDED"; },
+    db => { db.viewer.verificationStatus = "PENDING_KOOK"; },
+    db => { db.viewer.kookId = null; },
+    db => { db.viewer.kookId = " \t "; },
+    db => { db.viewerMissing = true; },
+  ];
+  for (const revoke of revocations) {
+    const database = new ViewerWorkerFakeDatabase();
+    const claimOptions = { now, leaseMs: 5 * minute, maxConcurrentJobs: 1, database: database as never };
+    revoke(database);
+    assert.equal(await claimNextLzyumiViewerRefreshJob(claimOptions), null);
+    assert.equal(database.jobs[0].status, "CANCELLED");
+    assert.equal(database.jobs[0].terminalCode, "TARGET_INELIGIBLE");
+    assert.equal(database.jobs[0].requestedAt, now);
+    assert.equal(database.jobs[0].attemptedAt, null);
+    assert.equal(database.jobs[0].attemptCount, 0);
+    assert.equal(database.jobs[0].leaseTokenHash, null);
+
+    const processing = new ViewerWorkerFakeDatabase();
+    const claim = await claimNextLzyumiViewerRefreshJob({ ...claimOptions, database: processing as never });
+    assert.ok(claim);
+    assert.equal(JSON.stringify(claim).includes(processing.viewer.id), false);
+    assert.equal(JSON.stringify(claim).includes("fixture-link"), false);
+    revoke(processing);
+    const finalize = () => finalizeLzyumiViewerRefreshJob({
+      now: new Date(now.getTime() + minute), database: processing as never,
+      input: { jobId: claim.id, leaseToken: claim.leaseToken, outcome: {
+        status: "SUCCEEDED", expectedTarget: claim.target, snapshot: viewerWorkerSnapshot(),
+      } },
+    });
+    const cancelled = await finalize();
+    assert.deepEqual(cancelled, {
+      status: "CANCELLED", terminalCode: "TARGET_INELIGIBLE", targetProfileId: targetId, replayed: false,
+    });
+    processing.viewer = new ViewerWorkerFakeDatabase().viewer;
+    processing.viewerMissing = false;
+    assert.deepEqual(await finalize(), { ...cancelled, replayed: true });
+    assert.equal(processing.profile.lzyumiLastLookupAt, null);
+    assert.equal(processing.profile.lzyumiRawProfile, null);
+    assert.equal(processing.jobs[0].attemptedAt, now);
+    assert.equal(processing.jobs[0].attemptCount, 1);
+  }
 });
 
 test("wrong and expired leases cannot replace a snapshot", async () => {

@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { readFile } from "fs/promises";
+import { allowsCompatibilityRead } from "@/lib/verified-facts-policy";
 import path from "path";
 import { STARTING_ELO } from "@/lib/elo";
 import { createPublicRiotIdResolver } from "@/lib/account-profile-dto";
@@ -895,6 +896,9 @@ export async function formatReportPreviewMessage(
     ].join("\n");
   }
 
+  if (!allowsCompatibilityRead()) {
+    return "Custom game discovery is temporarily unavailable. No report has been submitted.";
+  }
   await enqueueInhouseReportJob({
     sessionId: session.id,
     requestedByKookId: kookUserId,

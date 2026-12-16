@@ -84,6 +84,7 @@ function parseFinalizeInput(value: unknown): LzyumiViewerRefreshFinalizeInput | 
     !(typeof expectedTarget.expectedLastLookupAt === "string" ||
       expectedTarget.expectedLastLookupAt === null) ||
     !snapshot ||
+    (snapshot.observedAt !== undefined && typeof snapshot.observedAt !== "string") ||
     !("profileResponse" in snapshot) ||
     !("soloResponse" in snapshot) ||
     !("flexResponse" in snapshot)
@@ -103,6 +104,7 @@ function parseFinalizeInput(value: unknown): LzyumiViewerRefreshFinalizeInput | 
         expectedLastLookupAt: expectedTarget.expectedLastLookupAt,
       },
       snapshot: {
+        ...(typeof snapshot.observedAt === "string" ? { observedAt: snapshot.observedAt } : {}),
         profileResponse: snapshot.profileResponse,
         soloResponse: snapshot.soloResponse,
         flexResponse: snapshot.flexResponse,

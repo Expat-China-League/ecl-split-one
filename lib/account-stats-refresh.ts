@@ -109,6 +109,34 @@ export async function refreshAccountProfileStats(profile: RefreshableProfile) {
     };
   }
 
+  const source = process.env.ECL_FACTS_SCHEDULED_SOURCE || "legacy";
+  if (source !== "legacy") {
+    const fresh = source === "verified"
+      ? await import("@/lib/verified-refresh").then(({ readVerifiedReplacement }) => readVerifiedReplacement(profile)).catch(() => null)
+      : null;
+    if (!fresh) {
+      return { ok: false, profileId: profile.id, message: "Verified player evidence is unavailable." };
+    }
+    const replaced = await replaceLzyumiSnapshotIfCurrent({
+      database: prisma, target: profile,
+      data: {
+        openId: fresh.identity.openId,
+        lzyumiVerifiedAt: fresh.fetchedAt,
+        lzyumiLastLookupAt: fresh.fetchedAt,
+        lzyumiRawProfile: fresh.rawProfile as Prisma.InputJsonValue,
+        lzyumiRankedGames: fresh.rankedGames as Prisma.InputJsonValue,
+        lzyumiRecentStat: Prisma.JsonNull,
+        currentRank: getCurrentRankFromRawProfile(fresh.rawProfile),
+      },
+    });
+    if (!replaced) return { ok: true, profileId: profile.id, skipped: true, reason: "concurrent-refresh" as const };
+    return {
+      ok: true, profileId: profile.id, skipped: false,
+      rawProfile: "fulfilled" as const, rankedGames: "fulfilled" as const, recentStat: "unavailable" as const,
+      rankRows: hasRankRows(fresh.rawProfile),
+    };
+  }
+
   const lookupName = profile.riotTag
     ? `${profile.riotName}#${profile.riotTag}`
     : profile.riotName;
