@@ -1,8 +1,8 @@
 "use strict";
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { bindingKey, verifiedClient, verifiedWorkerClient, verifiedWriter, workerRole } = require("../verified-facts.cjs");
-const { processViewerRefreshJob } = require("../viewer-refresh-worker.cjs");
+const { bindingKey, inspectGeneralProjection, verifiedClient, verifiedWorkerClient, verifiedWriter, workerRole } = require("../verified-facts.cjs");
+const { processViewerRefreshJob, projectViewerRefreshSnapshot } = require("../viewer-refresh-worker.cjs");
 
 const target = {
   profileId: "account-one", riotName: "Synthetic", riotTag: "FIX", openId: "local-reference",
@@ -214,4 +214,129 @@ test("busy, withdrawal, authorization and transport failures never fall through 
   }
   const read = verifiedClient(env, async () => { throw new Error("sensitive failure"); });
   await assert.rejects(read(job), { code: "unavailable", message: "Verified player evidence is unavailable." });
+});
+
+function generalInput() {
+  const target = { server: "ionia", playerId: "fixture-bound", riotId: "Synthetic#FIX" };
+  const source = "approved-source";
+  const transport = "direct";
+  const nowMs = Date.parse("2026-12-17T05:17:22Z");
+  const base = {
+    source, transport, schemaVersion: "1", availability: "available", completeness: "complete",
+    visibility: "ecl", freshness: "stale", version: 1, id: target.playerId, correlationId: "fixture",
+  };
+  const games = Array.from({ length: 217 }, (_, i) => ({
+    id: "game-" + i, queue: i % 2 ? "solo" : "all", champion: "Sample", role: null, playedAt: null,
+    kills: i % 2 ? 0 : null, deaths: 2, assists: null, durationSeconds: null, won: i % 2 ? false : null,
+    items: [0, null, 301], privateExtra: "never return this",
+  }));
+  return { target, source, transport, nowMs,
+    profile: { ...base, section: "profile", observedAt: new Date(nowMs - 480000).toISOString(),
+      coverage: { queue: "all", observed: 1, total: 1 },
+      data: { server: target.server, riotId: target.riotId, verified: true, level: 0, iconId: 5,
+        ranks: [{ queue: "solo", tier: "DIAMOND", lp: null, wins: 0, losses: null }] } },
+    history: { ...base, section: "history", observedAt: new Date(nowMs - 360000).toISOString(),
+      coverage: { queue: "all", observed: games.length, total: games.length },
+      data: { playerId: target.playerId, server: target.server, verified: true, games } },
+  };
+}
+
+test("offline inspector validates every general card without manufacturing ranked windows or a writable snapshot", () => {
+  const input = generalInput();
+  const before = structuredClone(input);
+  const result = inspectGeneralProjection(input);
+  assert.deepEqual(input, before);
+  assert.equal(result.status, "compatible");
+  assert.equal(result.officialRefreshEligible, false);
+  assert.equal(result.games, 217);
+  assert.deepEqual(result.rankQueues, ["solo"]);
+  assert.equal(result.stale, true);
+  assert.equal(result.observedAt, input.profile.observedAt);
+  assert.equal(result.historyObservedAt, input.history.observedAt);
+  assert.deepEqual(result.reasons, ["missing-solo-history", "missing-flex-history", "incomplete-solo-rank", "missing-flex-rank", "stale"]);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-bound|Synthetic|game-|privateExtra|never return|openId/);
+  assert.throws(() => projectViewerRefreshSnapshot(job, result), { terminalCode: "IDENTITY_MISMATCH" });
+
+  input.target.server = input.profile.data.server = input.history.data.server = "super";
+  input.profile.data.ranks[0] = { queue: "solo", tier: "DIAMOND", lp: 0, wins: 0, losses: 0 };
+  input.profile.data.ranks.push({ queue: "flex", tier: "GOLD", lp: 40, wins: 1, losses: 1 });
+  for (const fact of [input.profile, input.history]) {
+    fact.observedAt = new Date(input.nowMs - 10).toISOString();
+    fact.freshness = "fresh";
+  }
+  const fresh = inspectGeneralProjection(input);
+  assert.equal(fresh.status, "compatible");
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.officialRefreshEligible, false);
+  assert.deepEqual(fresh.reasons, ["missing-solo-history", "missing-flex-history"]);
+  input.history.observedAt = new Date(input.nowMs - 300000).toISOString();
+  assert.ok(inspectGeneralProjection(input).stale);
+});
+
+test("offline inspection distinguishes absent and partial sections, unknown ranks and incompatible grants", () => {
+  const input = generalInput();
+  for (const section of ["profile", "history"]) {
+    assert.deepEqual(inspectGeneralProjection({ ...input, [section]: null }), {
+      status: "incompatible", officialRefreshEligible: false, reason: "missing-" + section,
+    });
+    for (const patch of [{ visibility: "deepward" }, { availability: "withdrawn" }, { availability: "restricted" }]) {
+      const restricted = inspectGeneralProjection({ ...input, [section]: { ...input[section], ...patch } });
+      assert.equal(restricted.reason, "restricted");
+      assert.equal(restricted.officialRefreshEligible, false);
+    }
+  }
+  input.history.completeness = "partial";
+  input.history.coverage.total++;
+  delete input.profile.data.ranks;
+  const partial = inspectGeneralProjection(input);
+  assert.equal(partial.status, "compatible");
+  for (const reason of ["partial-history", "missing-solo-rank", "missing-flex-rank"]) assert.ok(partial.reasons.includes(reason));
+  assert.equal(partial.officialRefreshEligible, false);
+});
+
+test("offline inspection rejects mismatched evidence and malformed tails without echoing values", () => {
+  for (const mutate of [
+    x => { x.target.playerId = "other"; },
+    x => { x.target.riotId = "Other#ID"; },
+    x => { x.target.server = "super"; },
+    x => { x.history.data.playerId = "other"; },
+    x => { x.profile.data.server = "super"; },
+    x => { x.profile.data.scoutingTag = "private"; },
+    x => { x.profile.data.verified = false; },
+    x => { x.profile.source = "other"; },
+    x => { x.history.transport = "browser"; },
+    x => { x.history.observedAt = new Date(x.nowMs + 1000).toISOString(); },
+    x => { x.history.schemaVersion = "2"; },
+    x => { x.history.coverage.queue = "solo"; },
+    x => { x.history.coverage.total++; },
+    x => { x.history.coverage.observed--; },
+    x => { x.profile.data.ranks.push({ ...x.profile.data.ranks[0] }); },
+    x => { x.profile.data.ranks[0].wins = -1; },
+    x => { delete x.profile.data.ranks[0].lp; },
+    x => { x.history.data.games.at(-1).id = "game-0"; },
+    x => { x.history.data.games.at(-1).won = 1; },
+    x => { x.history.data.games.at(-1).deaths = -1; },
+    x => { x.history.data.games.at(-1).items = [0, "unknown"]; },
+    x => { x.history.data.games.at(-1).playedAt = "invalid"; },
+    x => { x.history.data.games.at(-1).queue = "ranked"; },
+  ]) {
+    const input = generalInput();
+    mutate(input);
+    const result = inspectGeneralProjection(input);
+    assert.equal(result.status, "incompatible");
+    assert.equal(result.officialRefreshEligible, false);
+    assert.doesNotMatch(JSON.stringify(result), /private|Synthetic|fixture-bound|game-/);
+  }
+});
+
+test("the official receipt reader still rejects a general window, missing rank or null metric", async () => {
+  for (const mutate of [
+    fact => { if (fact.section === "history") fact.coverage.queue = "all"; },
+    fact => { if (fact.section === "profile") fact.data.ranks.pop(); },
+    fact => { if (fact.section === "profile") fact.data.ranks[0].lp = null; },
+    fact => { if (fact.section === "history") fact.data.games.at(-1).won = null; },
+  ]) {
+    const { read } = fixture({ change(fact) { mutate(fact); return fact; } });
+    await assert.rejects(read(job), { code: "invalid_evidence" });
+  }
 });
