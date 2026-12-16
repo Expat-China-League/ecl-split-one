@@ -303,6 +303,22 @@ test("a native general roster with different provider ID formats requires an exa
   assert.equal(preview.preview.kills, 7);
 });
 
+test("one other participant may have a 64-character ID in a verified native general roster", async () => {
+  const longId = "Y".repeat(64);
+  const update = r => { r[2].openIdNow = longId; };
+  const full = await alternateRoster({ update });
+  assert.equal(full.state, "ready");
+  const roster = full.detail.data.wgBattleDetailInfo;
+  assert.equal(new Set(roster.map(p => p.openIdNow)).size, 10);
+  assert.equal(roster[0].openIdNow, "P".repeat(56));
+  assert.equal(roster[1].nickNameStr, undefined);
+  assert.ok(roster[2].openIdNow.startsWith("participant-"));
+  assert.ok(!JSON.stringify(full).includes(longId));
+  const preview = await alternateRoster({ mode: "preview", update });
+  assert.equal(preview.state, "ready");
+  assert.equal(preview.preview.kills, 7);
+});
+
 test("a matching name alone cannot substitute for conflicting or incomplete match evidence", async () => {
   for (const options of [
     { queueId: 420 }, { native: false }, { bound: false }, { proof: false }, { openId: "P".repeat(44) },
@@ -316,6 +332,10 @@ test("a matching name alone cannot substitute for conflicting or incomplete matc
       (r, data) => { delete r[0].translateAreaId; data.areaId = 1; },
       r => { r[1].openIdNow = "P".repeat(56); },
       r => { r[1].openIdNow = "X".repeat(56); },
+      r => { r[1].openIdNow = "X".repeat(63); },
+      r => { r[1].openIdNow = "X".repeat(65); },
+      r => { r[0].openIdNow = "X".repeat(64); },
+      r => { r[1].openIdNow = "X".repeat(64); r[2].openIdNow = "Y".repeat(64); },
       r => { r[0].openIdNow = r[2].openIdNow; },
       r => { r[0].detailChampionId = 99; },
       r => { r[0].scoreInfo = "7/2/7"; },
@@ -326,6 +346,11 @@ test("a matching name alone cannot substitute for conflicting or incomplete matc
   ]) {
     for (const mode of ["preview", "full"]) {
       assert.deepEqual(await alternateRoster({ ...options, mode }), { state: "unavailable" });
+      const update = (roster, data) => {
+        roster[9].openIdNow = "Z".repeat(64);
+        options.update?.(roster, data);
+      };
+      assert.deepEqual(await alternateRoster({ ...options, mode, update }), { state: "unavailable" });
     }
   }
 });
