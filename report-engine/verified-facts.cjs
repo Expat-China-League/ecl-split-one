@@ -103,6 +103,13 @@ const timestamp = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2
   && Number.isFinite(Date.parse(value));
 const nullableCount = value => value === null || count(value);
 
+function validLocalMinute(value) {
+  if (typeof value !== "string") return false;
+  const match = /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01]) (?:[01]\d|2[0-3]):[0-5]\d$/.exec(value);
+  // The year is unknown, so February can include the 29th.
+  return !!match && Number(match[2]) <= [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][Number(match[1]) - 1];
+}
+
 function inspectCard(game, seen) {
   requireValue(reference(game?.id) && !seen.has(game.id), "invalid_card");
   seen.add(game.id);
@@ -111,6 +118,7 @@ function inspectCard(game, seen) {
     && (game.won == null || typeof game.won === "boolean")
     && (game.role == null || text(game.role))
     && (game.playedAt == null || timestamp(game.playedAt))
+    && (game.playedLocalTime === undefined || validLocalMinute(game.playedLocalTime))
     && ["kills", "deaths", "assists", "durationSeconds"].every(key => game[key] === undefined || nullableCount(game[key]))
     && (game.items === undefined || (Array.isArray(game.items) && game.items.every(nullableCount))), "invalid_card");
 }
@@ -119,15 +127,20 @@ function inspectCard(game, seen) {
 // expected service target. No lease, job, credentials, provider or DB access.
 // The aggregate deliberately cannot serve as a refresh snapshot or report.
 function inspectGeneralProjection(input) {
+  return inspectWindowProjection(input, "all");
+}
+
+function inspectWindowProjection(input, queue) {
   try {
+    requireValue(["all", "solo", "flex"].includes(queue), "invalid_coverage");
     const { target, source, transport, profile, history, nowMs } = input ?? {};
     requireValue([source, transport].every(v => typeof v === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/.test(v))
       && count(nowMs), "configuration");
     requireValue(reference(target?.playerId) && ["ionia", "super"].includes(target.server)
       && text(target.riotId) && /^[^#]+#[^#\s]+$/u.test(target.riotId), "identity_mismatch");
     const expected = { source, transport, playerId: target.playerId, server: target.server };
-    const reasons = ["missing-solo-history", "missing-flex-history"];
-    let stale = false;
+    const reasons = ["solo", "flex"].filter(q => q !== queue).map(q => "missing-" + q + "-history");
+    const age = {};
     for (const [section, fact] of [["profile", profile], ["history", history]]) {
       requireValue(fact, "missing-" + section);
       requireValue(fact.visibility === "ecl" && fact.availability === "available" && fact.data?.scoutingTag === undefined,
@@ -136,9 +149,10 @@ function inspectGeneralProjection(input) {
       requireValue(timestamp(fact.observedAt) && Date.parse(fact.observedAt) <= nowMs
         && ["fresh", "stale"].includes(fact.freshness)
         && (fact.correlationId === undefined || text(fact.correlationId)));
-      stale ||= fact.freshness === "stale" || nowMs - Date.parse(fact.observedAt) >= maxAgeMs;
+      age[section] = fact.freshness === "stale" || nowMs - Date.parse(fact.observedAt) >= maxAgeMs;
       const coverage = fact.coverage;
-      requireValue(coverage?.queue === "all" && count(coverage.observed) && count(coverage.total)
+      requireValue(coverage?.queue === (section === "profile" ? "all" : queue)
+        && count(coverage.observed) && count(coverage.total)
         && coverage.total >= coverage.observed
         && (fact.completeness === "partial" || (fact.completeness === "complete" && coverage.total === coverage.observed)),
       "invalid_coverage");
@@ -161,13 +175,17 @@ function inspectGeneralProjection(input) {
     }
     for (const queue of ["solo", "flex"]) if (!queues.has(queue)) reasons.push("missing-" + queue + "-rank");
 
-    const games = validateWindow(history, target.playerId, "all");
+    const games = validateWindow(history, target.playerId, queue);
     const seen = new Set();
-    for (const game of games) inspectCard(game, seen);
+    for (const game of games) {
+      inspectCard(game, seen);
+      requireValue(queue === "all" || game.queue === queue, "queue_mismatch");
+    }
+    const stale = age.profile || age.history;
     if (stale) reasons.push("stale");
     return {
       status: "compatible", officialRefreshEligible: false, reasons,
-      games: games.length, rankQueues: [...queues], stale,
+      games: games.length, rankQueues: [...queues], stale, profileStale: age.profile, historyStale: age.history,
       observedAt: new Date(Math.min(Date.parse(profile.observedAt), Date.parse(history.observedAt))).toISOString(),
       profileObservedAt: profile.observedAt, historyObservedAt: history.observedAt,
     };
@@ -307,4 +325,4 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
   };
 }
 
-module.exports = { bindingKey, inspectGeneralProjection, verifiedClient, verifiedWriter, verifiedWorkerClient, workerRole };
+module.exports = { bindingKey, inspectGeneralProjection, inspectWindowProjection, verifiedClient, verifiedWriter, verifiedWorkerClient, workerRole };

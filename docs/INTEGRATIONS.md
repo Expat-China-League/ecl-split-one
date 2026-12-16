@@ -249,6 +249,28 @@ The reader checks the bound player, server, full name and tag, fresh profile, bo
 
 For a rehearsal, drain refresh claims on the combined worker, switch that owner to `reports-only`, then start one `verified-refresh` worker. Leave custom reports and brokers on their existing owner. Exercise the scheduled selector separately. To roll back, stop verified claims, drain or expire outstanding leases, restore `combined` on the original owner, and restore each changed web selector to `legacy`. Never turn ranked cards into custom report evidence.
 
+### Inspect cached facts locally
+
+Run `node report-engine/inspect-cached-facts.cjs` from the repository root with `NODE_ENV=test` or `NODE_ENV=development`. Use a private process pipe for one UTF-8 JSON object on stdin. Keep credentials and player identifiers out of command arguments, logs and version control.
+
+| Input | Value |
+| --- | --- |
+| `url` | Isolated HTTP origin on `127.0.0.1` or `[::1]` with an explicit port. Use a service configured for persisted reads only, where a cache miss cannot schedule external work. |
+| `token` | Dedicated local bearer credential for cached lookups and the two section reads. |
+| `source`, `transport` | Expected provenance values for every returned section. |
+| `subjects` | Nonempty list of objects containing `server` (`ionia` or `super`) and `riotId` (full name and tag). |
+| `proofKey` | Optional, 32 independently generated random bytes encoded as 64 lowercase hexadecimal characters. Use the same one-time key in each reader for a comparison. Never use a service credential as this key. |
+
+The inspector submits one cached lookup per subject for each of `all`, `solo` and `flex`. It requires an immediate complete receipt and follows only the corresponding profile and history paths. It checks the credential scope through the returned visibility, enforces provenance and subject identity, and validates every card. Missing, restricted, pending or malformed responses fail with a nonzero exit code and a generic reason. There are no redirects, retries or fallback reads.
+
+Output is one aggregate JSON object with overall and per-server counts. Each window counts its own cards in full. `distinctGames` counts overlapping games once per subject. Empty means a complete window with zero cards. Partial windows, missing ranks and stale profiles or histories are counted separately. Staleness uses the service classification and the five-minute observation age limit at read time. A successful inspection always has `officialRefreshEligible: false` because the name lookup lacks an independently reviewed ECL binding. The inspector never starts the worker, claims a job or submits a snapshot.
+
+A card may supply a yearless `playedLocalTime` in `MM-DD HH:mm` format. The inspector accepts February 29, checks the calendar and clock, and leaves the year unknown.
+
+With `proofKey`, a successful run adds a single lowercase hexadecimal `proof`. Compare receipts only for the same ordered subjects and service snapshot. The HMAC-SHA256 key is the decoded byte sequence. Feed each pair in input order and, within a subject, in `all`, `solo`, `flex` order. Each input is the UTF-8 encoding of `JSON.stringify([profile.id, profile.version, profile.observedAt, profile.data, history.version, history.observedAt, history.coverage, history.data])` followed by one LF byte. Preserve the decoded service objects and their original field order. The key stays in the local process and no receipt is emitted on failure. Discard the key after comparing. A matching receipt covers only these fields and conveys no permission to write.
+
+Run `node --test report-engine/test/inspect-cached-facts.test.cjs` for the local HTTP rehearsal with synthetic data.
+
 ## Report engine
 
 `report-engine/` polls trusted job endpoints using a worker/job secret. It may read provider credentials from its deployment environment or ignored local environment file. It must not be the final authority for an ECL result: the website revalidates and owns the commit.

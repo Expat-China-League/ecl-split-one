@@ -273,6 +273,21 @@ test("offline inspector validates every general card without manufacturing ranke
   assert.ok(inspectGeneralProjection(input).stale);
 });
 
+test("offline local times accept leap day without assigning a year and reject impossible calendar or clock values", () => {
+  const input = generalInput();
+  const game = input.history.data.games.at(-1);
+  for (const value of ["01-01 00:00", "02-29 23:59", "04-30 09:30", "12-31 12:00"]) {
+    game.playedLocalTime = value;
+    assert.equal(inspectGeneralProjection(input).status, "compatible");
+    assert.equal(game.playedAt, null);
+  }
+  for (const value of [null, 0, "00-01 00:00", "13-01 00:00", "01-00 00:00", "02-30 00:00",
+    "04-31 00:00", "01-01 24:00", "01-01 12:60", "1-01 00:00", "01-01 0:00", "01-01 00:00:00"]) {
+    game.playedLocalTime = value;
+    assert.equal(inspectGeneralProjection(input).reason, "invalid_card");
+  }
+});
+
 test("offline inspection distinguishes absent and partial sections, unknown ranks and incompatible grants", () => {
   const input = generalInput();
   for (const section of ["profile", "history"]) {
