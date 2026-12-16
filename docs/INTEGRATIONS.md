@@ -128,6 +128,17 @@ Group by `operation` and `transport`. Use `status` for HTTP results, `failed` fo
 
 These measurements are passive. They leave the single in-flight request, pacing and retry policy unchanged. The events exclude URLs, account and game identifiers, raw headers, payloads and exception text. One-shot diagnostic commands keep their existing output.
 
+#### Readiness after a deployment
+
+Railway can report `SUCCESS` while the history page is still loading. The `ecl.lzyumi.capacity_ready` event confirms only that measurement is enabled. In the production `browser-strict` setup, the worker signs in automatically with a username and password, without a preset token. The login and history pages share an origin. In this setup, look for these messages in order in the new deployment's logs before starting a manual backfill.
+
+1. `Lzyumi browser session authenticated.`
+2. `Lzyumi history page ready.`
+
+Waiting for the page can consume the 45-second window for starting provider calls. A call already in progress may finish later. Check the original job and its retries before submitting another request.
+
+ECL and Deepward share the authenticated browser session. When changing Deepward request spacing, monitor ECL report processing and profile refresh latency alongside upstream traffic.
+
 #### Lookup contract
 
 An independent `REPORT_ENGINE_DEEPWARD_RANKED_SECRET` enables `POST /deepward/ranked` on the Report Engine listener. Only the Deepward worker should hold this Bearer credential. The endpoint takes a full `riotId` and `areaId` (`1` for Ionia or `31` for Super Server). It allows two requests per minute and one concurrent request per Report Engine process. Removing the credential disables the route.
