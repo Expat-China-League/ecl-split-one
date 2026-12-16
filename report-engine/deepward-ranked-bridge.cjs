@@ -173,7 +173,7 @@ function projectRanked(result, query) {
   };
 }
 
-function createDeepwardRequestGate(now = Date.now, detailLimit = 1) {
+function createDeepwardRequestGate(now = Date.now, detailLimit = 1, onBlocked) {
   let windowStart = null;
   let windowRequests = 0;
   let windowDetails = 0;
@@ -189,10 +189,22 @@ function createDeepwardRequestGate(now = Date.now, detailLimit = 1) {
     const exhausted = windowRequests >= REQUESTS_PER_WINDOW + detailLimit - 1 ||
       (kind === "detail" ? windowDetails >= detailLimit : windowRequests - windowDetails >= REQUESTS_PER_WINDOW);
     if (inFlight || exhausted) {
+      const retryAfterSeconds = exhausted ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5;
+      if (onBlocked) {
+        // Observers cannot change the response or delay the next admission.
+        try {
+          Promise.resolve(onBlocked({
+            event: "ecl.deepward.gate",
+            kind: kind === "detail" ? "detail" : "profile",
+            reason: exhausted ? "window" : "busy",
+            retryAfterSeconds,
+          })).catch(() => {});
+        } catch {}
+      }
       throw new GameFinderBrokerError("Too many requests.", {
         status: 429,
         code: "rate_limited",
-        retryAfterSeconds: exhausted ? Math.max(1, Math.ceil((windowStart + WINDOW_MS - time) / 1000)) : 5,
+        retryAfterSeconds,
       });
     }
     windowRequests += 1;

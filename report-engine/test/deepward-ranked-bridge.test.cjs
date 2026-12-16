@@ -5,7 +5,7 @@ const { spawn } = require("node:child_process");
 const http = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
-const { createDeepwardRankedLookup } = require("../deepward-ranked-bridge.cjs");
+const { createDeepwardRankedLookup, createDeepwardRequestGate } = require("../deepward-ranked-bridge.cjs");
 const { checkRankedVisibility, visibilityQueries } = require("../deepward-ranked-visibility.cjs");
 const { observeRankedPerformance } = require("../deepward-performance.cjs");
 const { EventEmitter } = require("node:events");
@@ -435,6 +435,35 @@ test("requires its own bearer before reading requests, and bounds provider work"
   assert.equal(calls, 3);
 });
 
+test("gate reports local overlap and window refusals without counting upstream failures", async () => {
+  let time = 0;
+  const events = [];
+  const run = createDeepwardRequestGate(() => time, 8, event => events.push(event));
+  let release;
+  const first = run("ranked", () => new Promise(resolve => { release = resolve; }));
+  await assert.rejects(run("detail", assert.fail), { status: 429, retryAfterSeconds: 5 });
+  release();
+  await first;
+  const upstream = Object.assign(new Error("synthetic"), { status: 429 });
+  await assert.rejects(run("ranked", () => { throw upstream; }), error => error === upstream);
+  time = 9_501;
+  await assert.rejects(run("ranked", assert.fail), { status: 429, retryAfterSeconds: 51 });
+  time = 60_000;
+  await run("ranked", () => true);
+  assert.deepEqual(events, [
+    { event: "ecl.deepward.gate", kind: "detail", reason: "busy", retryAfterSeconds: 5 },
+    { event: "ecl.deepward.gate", kind: "profile", reason: "window", retryAfterSeconds: 51 },
+  ]);
+});
+
+test("gate observer errors never replace a local refusal", async () => {
+  for (const observe of [() => { throw new Error("sync"); }, async () => { throw new Error("async"); }]) {
+    const run = createDeepwardRequestGate(() => 0, 1, observe);
+    await run("detail", () => true);
+    await assert.rejects(run("detail", assert.fail), { code: "rate_limited", status: 429, retryAfterSeconds: 60 });
+  }
+});
+
 test("the shared listener serves the new route only when enabled", async (t) => {
   const searchDeepwardRanked = createDeepwardRankedLookup({ secret, lookupRanked: rankedResponse });
   const finder = { secret: "synthetic-game-finder-secret", findCustomGames: assert.fail };
@@ -558,6 +587,8 @@ test("the Report Engine route verifies each queue and caps all upstream attempts
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let output = "";
+  child.stdout.on("data", chunk => { output += chunk; });
   const stopped = new Promise((resolve) => child.once("close", resolve));
   t.after(async () => { child.kill(); await stopped; });
   await new Promise((resolve, reject) => {
@@ -588,4 +619,19 @@ test("the Report Engine route verifies each queue and caps all upstream attempts
   assert.equal((await failed.json()).code, "provider_unavailable");
   assert.equal(attempts.length, 8);
   assert.equal(eclWrites, 0);
+
+  const blocked = await fetch(bridgeUrl, options);
+  assert.equal(blocked.status, 429);
+  assert.equal(attempts.length, 8);
+  child.kill();
+  await stopped;
+  const lines = output.split(/\r?\n/).filter(line => line.startsWith("{") && /"event":"ecl\.(lzyumi\.(request|capacity_ready)|deepward\.gate)"/.test(line));
+  assert.doesNotMatch(lines.join("\n"), /synthetic|credential|verified-test-subject|solo-1|redact|127\.0\.0\.1/i);
+  const events = lines.map(line => JSON.parse(line));
+  assert.equal(events.filter(e => e.event === "ecl.lzyumi.capacity_ready").length, 1);
+  const calls = events.filter(e => e.event === "ecl.lzyumi.request");
+  assert.equal(calls.length, 16);
+  assert(calls.every(e => e.operation === "history" && e.transport === "direct" && e.status === 200));
+  assert(calls.some(e => e.providerCode === "7"));
+  assert.deepEqual(events.filter(e => e.event === "ecl.deepward.gate").map(e => e.reason), ["window"]);
 });
