@@ -120,6 +120,16 @@ Never place a token, cookie, login, signed URL, provider response containing pla
 
 ### Temporary Deepward ranked lookup
 
+#### Capacity measurement
+
+While the Deepward broker is enabled, the Report Engine emits `ecl.lzyumi.capacity_ready` on startup. Count `ecl.lzyumi.request` by `startedAtMs` in rolling 60-second and daily windows. Each event represents one completed or failed attempt to the configured history, detail or recent-stat endpoint. This includes retries, direct fallbacks and statistics requested automatically by the page. The same process also serves ECL. These are shared service totals and do not track an individual account. A single profile or a detail after cache expiry may produce multiple requests.
+
+Group by `operation` and `transport`. Use `status` for HTTP results, `failed` for transport failures and `durationMs` for elapsed time. A zero status means no HTTP status was available. `providerCode` includes only known codes 1, 2, 6, 7 and 8 when available. Compare HTTP 429, 503 and `retryAfterSeconds` with successful throughput and latency per operation. A provider code or a generic 502 alone cannot identify a quota. Local refusals have a separate `ecl.deepward.gate` event with reason `busy` or `window`. They never start an upstream request.
+
+These measurements are passive. They leave the single in-flight request, pacing and retry policy unchanged. The events exclude URLs, account and game identifiers, raw headers, payloads and exception text. One-shot diagnostic commands keep their existing output.
+
+#### Lookup contract
+
 An independent `REPORT_ENGINE_DEEPWARD_RANKED_SECRET` enables `POST /deepward/ranked` on the Report Engine listener. Only the Deepward worker should hold this Bearer credential. The endpoint takes a full `riotId` and `areaId` (`1` for Ionia or `31` for Super Server). It allows two requests per minute and one concurrent request per Report Engine process. Removing the credential disables the route.
 
 The lookup reuses the configured Lzyumi session for a profile and two ranked history filters. Each lookup can start at most eight upstream history calls, with no new call after 45 seconds. Every returned envelope must identify the requested full Riot ID, server and provider player ID. The route never writes ECL data or returns provider session credentials.

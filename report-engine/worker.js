@@ -26,6 +26,7 @@ const {
   bindNativeDetailResponse, createDeepwardRankedDetail, createDeepwardRankedMatchProofs, matchesNativeDetailUrl,
 } = require("./deepward-ranked-detail.cjs");
 const { observeRankedPerformance } = require("./deepward-performance.cjs");
+const { createLzyumiCapacity } = require("./lzyumi-capacity.cjs");
 const { processViewerRefreshJob } = require("./viewer-refresh-worker.cjs");
 const {
   mapWithConcurrency,
@@ -339,15 +340,20 @@ function debugLzyumi(label, detail) {
   console.log(`[lzyumi-debug] ${label} ${JSON.stringify(detail)}`);
 }
 
+// Only long-running broker processes publish capacity events. Keep one-shot
+// diagnostics and offline fixtures independent of production telemetry.
+const capacityLog = event => console.log(JSON.stringify(event));
+let capacity = createLzyumiCapacity({ enabled: false });
+
 async function lzyumiFetchDirect(url) {
   const agent = nodeProxyAgent();
-  const response = await axios.get(url, {
+  const response = await capacity.direct(url, () => axios.get(url, {
     headers: LZYUMI_HEADERS,
     timeout: LZYUMI_TIMEOUT_MS,
     httpAgent: agent,
     httpsAgent: agent,
     proxy: false,
-  });
+  }));
   return response.data;
 }
 
@@ -424,6 +430,7 @@ function getBrowserContext() {
         "Sec-CH-UA-Platform": LZYUMI_HEADERS["Sec-CH-UA-Platform"],
       },
     }).then(async (context) => {
+      capacity.observeBrowser(context);
       await context.addInitScript(() => {
         Object.defineProperty(navigator, "webdriver", { get: () => undefined });
         Object.defineProperty(navigator, "languages", { get: () => ["zh-CN", "zh", "en-US", "en"] });
@@ -1975,7 +1982,12 @@ function startProviderBrokerIfEnabled() {
   if (!Number.isInteger(CHINA_STATS_BROKER_PORT) || CHINA_STATS_BROKER_PORT < 1 || CHINA_STATS_BROKER_PORT > 65_535) {
     throw new Error("Game Finder broker port is invalid.");
   }
-  const runDeepwardRequest = createDeepwardRequestGate(Date.now, 8);
+  const measure = !!(DEEPWARD_RANKED_SECRET || DEEPWARD_DETAIL_SECRET);
+  if (measure) {
+    capacity = createLzyumiCapacity({ enabled: true, baseUrl: LZYUMI_BASE, emit: capacityLog });
+    capacityLog({ event: "ecl.lzyumi.capacity_ready" });
+  }
+  const runDeepwardRequest = createDeepwardRequestGate(Date.now, 8, measure ? capacityLog : undefined);
   const matchProofs = DEEPWARD_DETAIL_SECRET ? createDeepwardRankedMatchProofs() : undefined;
   gameFinderBrokerServer = startGameFinderBrokerServer({
     port: CHINA_STATS_BROKER_PORT,
