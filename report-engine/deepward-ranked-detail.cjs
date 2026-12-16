@@ -111,17 +111,21 @@ function rosterSubject(players, query, data, native, proof) {
   const targets = players.filter((player) => identifier(player?.openIdNow) === query.openId);
   if (targets.length) return targets.length === 1 && sameSubject(targets[0], query, data) ? targets[0] : null;
 
-  // One native general feed uses a different ID format for the entire roster.
+  // Native general rosters can include one longer ID for a different participant.
   // The shape only selects the format. The bound URL, verified card and full
   // team checks still have to agree before emitting either a preview or a roster.
   if (!native || !proof || query.queueId !== GENERAL || query.openId.length !== 56 ||
-      players.length !== 10 || players.some((p) => clean(p?.openIdNow).length !== 44)) return null;
+      players.length !== 10) return null;
+  const lengths = players.map((p) => clean(p?.openIdNow).length);
+  if (lengths.some((size) => size !== 44 && size !== 64) ||
+      lengths.filter((size) => size === 64).length > 1) return null;
   const key = riotIdKey(query.riotId);
   if (!key || /[*＊…]/u.test(key)) return null;
   const matches = players.filter((p) => [p.nickNameStr, p.nickName].some((name) => riotIdKey(name) === key));
   if (matches.length !== 1) return null;
   const [subject] = matches;
-  if ((subject.identityVisibility != null && clean(subject.identityVisibility).toLowerCase() !== "public") ||
+  if (clean(subject.openIdNow).length !== 44 ||
+      (subject.identityVisibility != null && clean(subject.identityVisibility).toLowerCase() !== "public") ||
       riotIdKey(subject.nickNameStr || subject.nickName) !== key ||
       !sameArea(subject, query, data, false)) return null;
   return subject;
