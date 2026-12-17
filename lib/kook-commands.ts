@@ -53,6 +53,7 @@ function toJson(value: unknown): Prisma.InputJsonValue {
 
 const ACTIVE_REPORT_HOURS = 48;
 const REPORT_CONFIRM_MINUTES = 20;
+const REPORT_UNAVAILABLE = "Custom game reporting is temporarily unavailable. No report has been submitted.";
 const REQUIRED_REPORT_MATCHES = Number(process.env.INHOUSE_REPORT_REQUIRED_MATCHES || 8);
 const REPORT_CANDIDATE_LIMIT = Number(process.env.INHOUSE_REPORT_CANDIDATE_LIMIT || 24);
 const REPORT_LZYUMI_ALL_COUNT = Number(process.env.INHOUSE_REPORT_LZYUMI_ALL_COUNT || 20);
@@ -887,6 +888,7 @@ export async function formatReportPreviewMessage(
     return multipleSessionMessage(sessions);
   }
 
+  if (!allowsCompatibilityRead()) return REPORT_UNAVAILABLE;
   const existingPending = pendingReportFromJson(session.reportRawJson);
   if (existingPending?.reporterKookUserId === kookUserId) {
     return [
@@ -896,9 +898,6 @@ export async function formatReportPreviewMessage(
     ].join("\n");
   }
 
-  if (!allowsCompatibilityRead()) {
-    return "Custom game discovery is temporarily unavailable. No report has been submitted.";
-  }
   await enqueueInhouseReportJob({
     sessionId: session.id,
     requestedByKookId: kookUserId,
@@ -950,6 +949,7 @@ export async function submitPendingReportMessage(kookUserId: string) {
     return "No pending report confirmation found. Type !report first.";
   }
 
+  if (!allowsCompatibilityRead()) return REPORT_UNAVAILABLE;
   const ageMs = Date.now() - new Date(pending.createdAt).getTime();
   if (!Number.isFinite(ageMs) || ageMs > REPORT_CONFIRM_MINUTES * 60 * 1000) {
     await prisma.inhouseSession.update({

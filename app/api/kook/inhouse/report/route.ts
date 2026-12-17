@@ -323,6 +323,9 @@ export async function POST(request: Request) {
     );
   }
 
+  // Isolated reads cannot confirm a custom result, even when a pending
+  // report already includes a complete game. Completed receipts stay readable.
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const server = getChinaServer(reporterProfile?.chinaServerId);
 
   let recentMatch: LzyumiRecentMatch;
@@ -346,7 +349,6 @@ export async function POST(request: Request) {
     // Fetch detail if not provided or incomplete
     const detailPlayers = detail.data?.wgBattleDetailInfo;
     if (!detailPlayers || detailPlayers.length === 0) {
-      if (!allowsCompatibilityRead()) return unsupportedRead();
       const freshDetail = await fetchLzyumiMatchDetail({
         openId,
         gameId,
@@ -366,7 +368,6 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
-    if (!allowsCompatibilityRead()) return unsupportedRead();
     const latest = await fetchLatestLzyumiMatch({
       riotName: reporterProfile.riotName,
       areaId: server.id,
