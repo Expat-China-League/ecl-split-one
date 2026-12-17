@@ -23,7 +23,10 @@ test("scheduled deferral reuses an attempt across claims and leaves unstarted ro
   const second = { ...row, id: "untouched", profile: { ...profile, id: "second" } };
   const db = {
     lzyumiRefreshQueue: {
-      findMany: async () => row.status === "PENDING" ? [structuredClone(row), second] : [structuredClone(row)],
+      findMany: async ({ where, take }: { where: { status: { in: string[] } }; take: number }) => {
+        const available = row.status === "PENDING" ? [row, second] : [row];
+        return structuredClone(available.filter(r => where.status.in.includes(r.status)).slice(0, take));
+      },
       updateMany: async ({ where, data }: { where: Partial<typeof row>; data: Partial<typeof row> }) => {
         if (!where.id) return { count: 0 };
         assert.equal(where.id, row.id);
@@ -70,7 +73,7 @@ test("scheduled deferral reuses an attempt across claims and leaves unstarted ro
   assert.notEqual(verifiedAttemptKey({ ...row, attemptCount: 2 }), attempts[0]);
   assert.notEqual(verifiedAttemptKey({ ...row, profile: { ...profile, openId: "new" } }), attempts[0]);
   assert.equal(row.lastSuccessAt, null);
-  assert.equal(row.status, "WAITING");
+  assert.equal(row.status, "DEFERRED");
   // A manual write completed while waiting. No second provider submission.
   profile.lzyumiLastLookupAt = new Date(Date.now() - 1000);
   await processLzyumiRefreshQueue(2);

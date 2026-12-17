@@ -139,11 +139,11 @@ async function nextQueuedProfiles(limit: number, verified: boolean) {
     },
   });
 
-  const rows = await prisma.lzyumiRefreshQueue.findMany({
+  const now = new Date();
+  const due = (statuses: string[], take: number) => prisma.lzyumiRefreshQueue.findMany({
     where: {
-      // A verified continuation must never fall through to the legacy source.
-      status: { in: verified ? ["PENDING", "FAILED", "WAITING", "VERIFYING"] : ["PENDING", "FAILED"] },
-      nextAttemptAt: { lte: new Date() },
+      status: { in: statuses },
+      nextAttemptAt: { lte: now },
       profile: {
         accountStatus: "ACTIVE",
         verificationStatus: "VERIFIED",
@@ -154,8 +154,9 @@ async function nextQueuedProfiles(limit: number, verified: boolean) {
     orderBy: [
       { nextAttemptAt: "asc" },
       { updatedAt: "asc" },
+      { id: "asc" },
     ],
-    take: limit,
+    take,
     include: {
       profile: {
         select: {
@@ -171,7 +172,13 @@ async function nextQueuedProfiles(limit: number, verified: boolean) {
     },
   });
 
-  return rows;
+  // The legacy reader cannot continue paired work. Give a due continuation
+  // one turn ahead of the backlog while its receipt can still be fresh.
+  if (!verified) return due(["PENDING", "FAILED"], limit);
+  const priority = await due(["WAITING", "VERIFYING"], limit);
+  if (priority.length >= limit) return priority;
+  const ordinary = await due(["PENDING", "FAILED", "DEFERRED"], limit - priority.length);
+  return priority.concat(ordinary);
 }
 
 async function notifyFailedRefresh(profile: RefreshProfile, errorMessage: string, attempts: number) {
@@ -246,6 +253,9 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
     if (claimed.count !== 1) continue;
 
     const claim = { id: row.id, status, lastAttemptAt: claimStartedAt };
+    // A repeated deferral joins the normal queue by due time. Do not let a
+    // single slow player monopolize a batch of one.
+    const waiting = row.status === "PENDING" || row.status === "FAILED" ? "WAITING" : "DEFERRED";
     try {
       const result = await refreshAccountProfileStats(profile, verified ? {
         deadline, signal, attempt: { id: row.id, startedAt: claimStartedAt, key: verifiedAttemptKey(row) },
@@ -259,7 +269,7 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
         // No write was confirmed. Let the next scan check the current identity
         // and observation before deciding whether any work is still needed.
         const released = await prisma.lzyumiRefreshQueue.updateMany({
-          where: claim, data: { status: "WAITING", nextAttemptAt: new Date() },
+          where: claim, data: { status: waiting, nextAttemptAt: new Date() },
         });
         if (released.count === 1) results.push({ ...result, displayName: profile.displayName, riotId: riotId(profile) });
         continue;
@@ -285,7 +295,7 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
     } catch (error) {
       if (verified && error instanceof DeferredVerifiedRead) {
         const saved = await prisma.lzyumiRefreshQueue.updateMany({
-          where: claim, data: { status: "WAITING", nextAttemptAt: error.retryAt },
+          where: claim, data: { status: waiting, nextAttemptAt: error.retryAt },
         });
         if (saved.count === 1) results.push({
           ok: false, pending: true, profileId: profile.id, displayName: profile.displayName, riotId: riotId(profile),
@@ -300,7 +310,9 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
         !row.notifiedAt;
 
       const finalized = await prisma.lzyumiRefreshQueue.updateMany({
-        where: claim,
+        where: verified ? {
+          ...claim, profile: { is: target }, nextAttemptAt: { gt: new Date() },
+        } : claim,
         data: {
           status: "FAILED",
           attemptCount,
@@ -310,7 +322,19 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
         },
       });
 
-      if (shouldNotify && finalized.count === 1) {
+      if (finalized.count !== 1) {
+        // An independent refresh, revocation, or a later claim won the race.
+        // Only release our own still-valid claim. The next scan rechecks
+        // the target without counting or announcing an obsolete error.
+        if (verified) {
+          await prisma.lzyumiRefreshQueue.updateMany({
+            where: { ...claim, nextAttemptAt: { gt: new Date() } },
+            data: { status: "DEFERRED", nextAttemptAt: new Date() },
+          });
+        }
+        continue;
+      }
+      if (shouldNotify) {
         notifyFailedRefresh(row.profile, message, attemptCount).catch((notifyError) => {
           console.error("KOOK admin refresh failure notification failed:", notifyError);
         });
@@ -346,7 +370,7 @@ export async function getLzyumiRefreshQueueSnapshot() {
         },
       },
     }),
-    prisma.lzyumiRefreshQueue.count({ where: { status: { in: ["PENDING", "WAITING"] } } }),
+    prisma.lzyumiRefreshQueue.count({ where: { status: { in: ["PENDING", "WAITING", "DEFERRED"] } } }),
     prisma.lzyumiRefreshQueue.count({ where: { status: { in: ["PROCESSING", "VERIFYING"] } } }),
   ]);
 
