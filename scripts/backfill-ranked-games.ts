@@ -1,3 +1,4 @@
+import "./require-compatibility.cjs";
 import { prisma } from "@/lib/prisma";
 import { fetchLzyumiRankedGames } from "@/lib/lzyumi";
 import { Prisma } from "@prisma/client";

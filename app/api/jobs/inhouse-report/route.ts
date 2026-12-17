@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import {
   claimNextInhouseReportJob,
   completeInhouseReportConfirmationJob,
@@ -22,6 +23,8 @@ export async function GET(request: Request) {
   if (unauthorizedReportWorker(request)) {
     return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
+  // Polling claims work, including retries and previously queued confirmations.
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   const url = new URL(request.url);
   const workerId = clean(url.searchParams.get("workerId")) || "report-engine";

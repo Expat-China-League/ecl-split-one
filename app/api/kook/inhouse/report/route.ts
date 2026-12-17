@@ -20,6 +20,7 @@ import {
   isReportableInhouseStatus,
 } from "@/lib/inhouse-report-lifecycle";
 import { acquireRankedInhouseReportLock } from "@/lib/inhouse-report-lock";
+import { completedReportReceipt } from "@/lib/inhouse-report-receipt";
 import { syncPlayerForProfile } from "@/lib/player-profile-sync";
 import { prisma } from "@/lib/prisma";
 import { invalidateInhouseReadCache } from "@/lib/inhouse-read-cache";
@@ -253,32 +254,8 @@ export async function POST(request: Request) {
   }
 
   if (requestedSessionId) {
-    const completedSession = await prisma.inhouseSession.findFirst({
-      where: {
-        id: requestedSessionId,
-        status: "COMPLETED",
-        ...(adminOverride ? {} : { players: { some: { kookUserId: reporterKookUserId } } }),
-      },
-      select: {
-        id: true,
-        gameLabel: true,
-        matchId: true,
-        matchGameId: true,
-        lzyumiGameId: true,
-      },
-    });
-
-    if (completedSession) {
-      return NextResponse.json({
-        ok: true,
-        status: "ALREADY_REPORTED",
-        reply: `${completedSession.gameLabel ?? "This inhouse"} has already been reported.`,
-        sessionId: completedSession.id,
-        matchId: completedSession.matchId,
-        matchGameId: completedSession.matchGameId,
-        lzyumiGameId: completedSession.lzyumiGameId,
-      });
-    }
+    const receipt = await completedReportReceipt(requestedSessionId, reporterKookUserId, adminOverride);
+    if (receipt) return NextResponse.json(receipt);
   }
 
   let session: Awaited<ReturnType<typeof findActiveSessionForReporter>>;
