@@ -21,6 +21,7 @@ import {
 } from "@/lib/inhouse-report-lifecycle";
 import { acquireRankedInhouseReportLock } from "@/lib/inhouse-report-lock";
 import { completedReportReceipt } from "@/lib/inhouse-report-receipt";
+import { reportMetrics, reportTeamGold } from "@/lib/inhouse-report-metrics";
 import { syncPlayerForProfile } from "@/lib/player-profile-sync";
 import { prisma } from "@/lib/prisma";
 import { invalidateInhouseReadCache } from "@/lib/inhouse-read-cache";
@@ -109,10 +110,6 @@ function parseScoreInfo(value: unknown) {
     deaths: Number(match[2]),
     assists: Number(match[3]),
   };
-}
-
-function safeNumber(value: unknown, fallback = 0) {
-  return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback;
 }
 
 function isPlayerWin(player: LzyumiPlayerDetail) {
@@ -490,14 +487,11 @@ export async function POST(request: Request) {
     (sum, row) => sum + parseScoreInfo(row.detailPlayer.scoreInfo).kills,
     0,
   );
-  const blueGold = blueRows.reduce(
-    (sum, row) => sum + safeNumber(row.detailPlayer.goldEarned ?? row.detailPlayer.echartsMap?.goldEarned),
-    0,
-  );
-  const redGold = redRows.reduce(
-    (sum, row) => sum + safeNumber(row.detailPlayer.goldEarned ?? row.detailPlayer.echartsMap?.goldEarned),
-    0,
-  );
+  const blueGold = reportTeamGold(blueRows.map((row) => row.detailPlayer));
+  const redGold = reportTeamGold(redRows.map((row) => row.detailPlayer));
+  if (blueGold === null || redGold === null) {
+    return NextResponse.json({ message: "Team gold exceeds the supported range." }, { status: 422 });
+  }
   const mvpName =
     matchedRows.find((row) => row.detailPlayer.wasMvp === "1")?.sessionPlayer.displayName ?? null;
 
@@ -658,8 +652,7 @@ export async function POST(request: Request) {
           kills: score.kills,
           deaths: score.deaths,
           assists: score.assists,
-          gold: safeNumber(row.detailPlayer.goldEarned ?? row.detailPlayer.echartsMap?.goldEarned),
-          damage: safeNumber(row.detailPlayer.totalDamageDealt ?? row.detailPlayer.echartsMap?.totalDamageDealt),
+          ...reportMetrics(row.detailPlayer),
           isWin,
           isMVP: row.detailPlayer.wasMvp === "1",
           isSVP: row.detailPlayer.wasSvp === "1",
