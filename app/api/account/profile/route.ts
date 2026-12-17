@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
+import { verifiedDeadline } from "@/lib/verified-refresh-budget";
 import { createUniqueKookVerification, getKookVerificationExpiresAt } from "@/lib/kook-verification";
 import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
 import { getChinaServer, fetchLzyumiRecentStat, fetchLzyumiRankedGames, lookupLzyumiIdentity } from "@/lib/lzyumi";
@@ -33,6 +34,7 @@ import {
 } from "@/lib/account-profile-dto";
 
 export const preferredRegion = "icn1";
+export const maxDuration = 120;
 
 const lzyumiSnapshotWriteTargetSelect = {
   id: true,
@@ -136,11 +138,11 @@ async function runInitialLzyumiRefresh(profile: {
   lzyumiRawProfile?: unknown;
   lzyumiRecentStat?: unknown;
   lzyumiRankedGames?: unknown;
-}) {
+}, deadline: number, signal: AbortSignal) {
   if (!needsInitialLzyumiRefresh(profile)) return;
 
   try {
-    await refreshAccountProfileStats(profile);
+    await refreshAccountProfileStats(profile, { deadline, signal });
   } catch (error) {
     console.warn("Initial Lzyumi refresh failed:", error);
   }
@@ -331,6 +333,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const deadline = verifiedDeadline();
   const account = await getAccountFromRequest(request);
 
   if (!account) {
@@ -534,7 +537,7 @@ export async function POST(request: Request) {
   }
 
   if (profile) {
-    await runInitialLzyumiRefresh(profile);
+    await runInitialLzyumiRefresh(profile, deadline, request.signal);
   }
 
   const responseProfile = profile

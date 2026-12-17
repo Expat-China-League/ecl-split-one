@@ -199,20 +199,23 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
   requireValue(typeof window === "undefined", "configuration");
   const { origin, token, links, source, transport } = configuration(env);
 
-  async function read(path, deadline, payload, key) {
+  async function read(path, deadline, signal, payload, key) {
     const left = deadline - Date.now();
     requireValue(left > 0, "deadline");
+    const timeout = AbortSignal.timeout(left);
+    const cancelled = () => signal.aborted || timeout.aborted || Date.now() >= deadline;
+    requireValue(!cancelled(), "deadline");
     let response;
     try {
       response = await fetchImpl(origin + path, {
         method: payload ? "POST" : "GET",
-        redirect: "error", cache: "no-store", signal: AbortSignal.timeout(left),
+        redirect: "error", cache: "no-store", signal: AbortSignal.any([signal, timeout]),
         headers: { Authorization: "Bearer " + token,
           ...(payload && { "Content-Type": "application/json", "Idempotency-Key": key }) },
         ...(payload && { body: JSON.stringify(payload) }),
       });
     } catch {
-      throw new FactsError("unavailable");
+      throw new FactsError(cancelled() ? "deadline" : "unavailable");
     }
     if (response.status !== 200 && !(payload && response.status === 202)) {
       await response.body?.cancel().catch(() => {});
@@ -230,20 +233,25 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
       }
       return JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
-      throw new FactsError("invalid_response");
+      throw new FactsError(cancelled() ? "deadline" : "invalid_response");
     }
   }
 
-  async function lookup(playerId, server, queue, sections, jobId, deadline) {
+  async function lookup(playerId, server, queue, sections, job, deadline, signal) {
     const intent = { region: "CN", playerId, server, queue, sections, freshness: "refresh" };
-    const key = digest(["refresh", jobId, intent]);
+    // Recover both halves of a scheduled refresh even when the first request
+    // finished before the other reached the service. Each key remains distinct.
+    const key = job.paired === true
+      ? "pair1." + digest(["scheduled", job.id, playerId, server]) + "." + queue
+      : digest(["refresh", job.id, intent]);
     // Retrying an ambiguous network failure must preserve the exact intent and key.
+    const submit = () => read("/v1/lookups", deadline, signal, intent, key);
     let receipt;
     try {
-      receipt = await read("/v1/lookups", deadline, intent, key);
+      receipt = await submit();
     } catch (error) {
       if (error.code !== "unavailable") throw error;
-      receipt = await read("/v1/lookups", deadline, intent, key);
+      receipt = await submit();
     }
     const id = receipt?.id;
     requireValue(reference(id));
@@ -257,18 +265,27 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
           const href = "/v1/players/" + playerId + (section === "history" ? "/history?queue=" + queue : "");
           // Never resolve arbitrary links or follow a redirect with the worker credential.
           requireValue(row?.outcome === "ready" && row.href === href && count(row.version) && row.version > 0);
-          const fact = await read(href, deadline);
-          // A link serves the newest revision. Never accept a result older than the receipt.
-          requireValue(fact?.version >= row.version && fact.completeness === "complete" && fact.freshness === "fresh");
+          const fact = await read(href, deadline, signal);
+          // Links serve the latest revision. A resumed pair must stay on the original receipt.
+          requireValue(job.paired === true ? fact?.version === row.version : fact?.version >= row.version);
+          requireValue(fact.completeness === "complete" && fact.freshness === "fresh");
           validateFact(fact, section, { source, transport, playerId, server });
           return fact;
         }));
       }
       requireValue(["pending", "partial"].includes(receipt.state)
-        && Number.isSafeInteger(receipt.retryAfterMs) && receipt.retryAfterMs > 0
-        && receipt.retryAfterMs < deadline - Date.now(), "unavailable");
-      await wait(receipt.retryAfterMs);
-      receipt = await read("/v1/jobs/" + id, deadline);
+        && Number.isSafeInteger(receipt.retryAfterMs) && receipt.retryAfterMs > 0, "unavailable");
+      const retryAt = Date.now() + receipt.retryAfterMs;
+      requireValue(Number.isFinite(new Date(retryAt).getTime()), "invalid_response");
+      if (retryAt >= deadline) {
+        throw Object.assign(new FactsError("deadline"), { retryAt });
+      }
+      try {
+        await wait(receipt.retryAfterMs, undefined, { signal });
+      } catch {
+        throw Object.assign(new FactsError("deadline"), { retryAt });
+      }
+      receipt = await read("/v1/jobs/" + id, deadline, signal);
     }
   }
 
@@ -281,10 +298,29 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
     requireValue(reference(playerId), "identity_mismatch");
     const deadline = Date.parse(job.leaseExpiresAt) - 1000;
     requireValue(Number.isFinite(deadline) && deadline > Date.now(), "deadline");
-    const [[profile, solo], [flex]] = await Promise.all([
-      lookup(playerId, server, "solo", ["profile", "history"], job.id, deadline),
-      lookup(playerId, server, "flex", ["history"], job.id, deadline),
-    ]);
+    const controller = new AbortController();
+    const signal = job.signal ? AbortSignal.any([controller.signal, job.signal]) : controller.signal;
+    // End sibling polling when either queue fails. No provider work is cancelled.
+    // If both sides have pending receipts, honor the later retry instruction.
+    // A terminal refusal still takes precedence over either pending result.
+    async function branch(queue, sections) {
+      try {
+        return await lookup(playerId, server, queue, sections, job, deadline, signal);
+      } catch (error) {
+        if (error.code === "deadline") return { retryAt: error.retryAt ?? Date.now() };
+        throw error;
+      }
+    }
+    const pair = await Promise.all([
+      branch("solo", ["profile", "history"]),
+      branch("flex", ["history"]),
+    ]).finally(() => controller.abort());
+    if (pair.some(outcome => !Array.isArray(outcome))) {
+      throw Object.assign(new FactsError("deadline"), {
+        retryAt: Math.max(...pair.map(outcome => Array.isArray(outcome) ? 0 : outcome.retryAt)),
+      });
+    }
+    const [[profile, solo], [flex]] = pair;
     const fullName = target.riotName + "#" + target.riotTag;
     validateProfileName(profile, fullName);
     const ranks = profile.data.ranks;
@@ -320,7 +356,8 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
     const previous = target.expectedLastLookupAt === null ? 0 : Date.parse(target.expectedLastLookupAt);
     const now = Date.now();
     requireValue(Math.max(...times) <= now && now - oldest < maxAgeMs
-      && oldest > previous && now < deadline, "stale");
+      && oldest > previous, "stale");
+    requireValue(now < deadline && !job.signal?.aborted, "deadline");
     return {
       observedAt: new Date(oldest).toISOString(),
       resolvedRiotId: profile.data.riotId, openId: target.openId, areaId: target.chinaServerId,

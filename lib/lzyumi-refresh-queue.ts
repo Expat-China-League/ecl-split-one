@@ -1,4 +1,9 @@
+import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
+import { lzyumiSnapshotWriteWhere } from "@/lib/lzyumi-snapshot-write";
+import {
+  canStartVerifiedRead, DeferredVerifiedRead, VERIFIED_READ_BUDGET_MS, verifiedDeadline,
+} from "@/lib/verified-refresh-budget";
 import {
   LZYUMI_REFRESH_INTERVAL_MS,
   refreshAccountProfileStats,
@@ -120,7 +125,7 @@ export async function enqueueDueLzyumiRefreshes(limit: number) {
   return updated.count + created.count;
 }
 
-async function nextQueuedProfiles(limit: number) {
+async function nextQueuedProfiles(limit: number, verified: boolean) {
   await prisma.lzyumiRefreshQueue.updateMany({
     where: {
       status: "PROCESSING",
@@ -136,7 +141,8 @@ async function nextQueuedProfiles(limit: number) {
 
   const rows = await prisma.lzyumiRefreshQueue.findMany({
     where: {
-      status: { in: ["PENDING", "FAILED"] },
+      // A verified continuation must never fall through to the legacy source.
+      status: { in: verified ? ["PENDING", "FAILED", "WAITING", "VERIFYING"] : ["PENDING", "FAILED"] },
       nextAttemptAt: { lte: new Date() },
       profile: {
         accountStatus: "ACTIVE",
@@ -182,38 +188,84 @@ async function notifyFailedRefresh(profile: RefreshProfile, errorMessage: string
   );
 }
 
-export async function processLzyumiRefreshQueue(limit: number) {
-  const rows = await nextQueuedProfiles(limit);
+// The same logical attempt must recover the same two receipts, even if a
+// process died after sending a POST. Only a terminal outcome or changed
+// binding/version starts a new intent. The service receives an opaque digest.
+export function verifiedAttemptKey(row: {
+  id: string; attemptCount: number; lastSuccessAt: Date | null; profile: RefreshProfile;
+}) {
+  const p = row.profile;
+  return createHash("sha256").update(JSON.stringify([
+    "scheduled-v1", row.id, row.attemptCount, row.lastSuccessAt,
+    p.id, p.openId, p.chinaServerId, p.riotName, p.riotTag, p.lzyumiLastLookupAt,
+  ])).digest("hex");
+}
+
+export async function processLzyumiRefreshQueue(limit: number, deadline = verifiedDeadline(), signal?: AbortSignal) {
+  const verified = process.env.ECL_FACTS_SCHEDULED_SOURCE === "verified";
+  const rows = await nextQueuedProfiles(limit, verified);
   const results = [];
 
   for (const row of rows) {
+    if (verified && !canStartVerifiedRead(deadline, signal)) break;
     const claimStartedAt = new Date();
+    const status = verified ? "VERIFYING" : "PROCESSING";
+    const profile = row.profile;
+    const target = { ...lzyumiSnapshotWriteWhere(profile), accountStatus: "ACTIVE", verificationStatus: "VERIFIED" } as const;
+    // A manual refresh may have completed while a retry was waiting.
+    if (verified && profile.lzyumiLastLookupAt
+      && profile.lzyumiLastLookupAt.getTime() >= Date.now() - LZYUMI_REFRESH_INTERVAL_MS) {
+      const skipped = await prisma.lzyumiRefreshQueue.updateMany({
+        where: { id: row.id, status: row.status, updatedAt: row.updatedAt, profile: { is: target } },
+        data: {
+          status: "SUCCEEDED", lastSuccessAt: profile.lzyumiLastLookupAt,
+          nextAttemptAt: new Date(profile.lzyumiLastLookupAt.getTime() + LZYUMI_REFRESH_INTERVAL_MS),
+          attemptCount: 0, lastError: null, notifiedAt: null,
+        },
+      });
+      if (skipped.count === 1) results.push({
+        ok: true, skipped: true, reason: "already-fresh", profileId: profile.id,
+        displayName: profile.displayName, riotId: riotId(profile),
+      });
+      continue;
+    }
     const claimed = await prisma.lzyumiRefreshQueue.updateMany({
       where: {
         id: row.id,
         status: row.status,
         updatedAt: row.updatedAt,
+        ...(verified && { profile: { is: target } }),
       },
       data: {
-        status: "PROCESSING",
+        status,
         lastAttemptAt: claimStartedAt,
+        // Persist a reclaim point before any request, including the first POST.
+        ...(verified && { nextAttemptAt: new Date(claimStartedAt.getTime() + VERIFIED_READ_BUDGET_MS + 10_000) }),
       },
     });
     if (claimed.count !== 1) continue;
 
+    const claim = { id: row.id, status, lastAttemptAt: claimStartedAt };
     try {
-      const result = await refreshAccountProfileStats(row.profile);
+      const result = await refreshAccountProfileStats(profile, verified ? {
+        deadline, signal, attempt: { id: row.id, startedAt: claimStartedAt, key: verifiedAttemptKey(row) },
+      } : {});
 
       if (!result.ok) {
         throw new Error(result.message);
       }
 
-      await prisma.lzyumiRefreshQueue.updateMany({
-        where: {
-          id: row.id,
-          status: "PROCESSING",
-          lastAttemptAt: claimStartedAt,
-        },
+      if (verified && result.skipped) {
+        // No write was confirmed. Let the next scan check the current identity
+        // and observation before deciding whether any work is still needed.
+        const released = await prisma.lzyumiRefreshQueue.updateMany({
+          where: claim, data: { status: "WAITING", nextAttemptAt: new Date() },
+        });
+        if (released.count === 1) results.push({ ...result, displayName: profile.displayName, riotId: riotId(profile) });
+        continue;
+      }
+      const completed = await prisma.lzyumiRefreshQueue.updateMany({
+        where: claim,
         data: {
           status: "SUCCEEDED",
           attemptCount: 0,
@@ -224,12 +276,22 @@ export async function processLzyumiRefreshQueue(limit: number) {
         },
       });
 
+      if (completed.count !== 1) continue;
       results.push({
         ...result,
         displayName: row.profile.displayName,
         riotId: riotId(row.profile),
       });
     } catch (error) {
+      if (verified && error instanceof DeferredVerifiedRead) {
+        const saved = await prisma.lzyumiRefreshQueue.updateMany({
+          where: claim, data: { status: "WAITING", nextAttemptAt: error.retryAt },
+        });
+        if (saved.count === 1) results.push({
+          ok: false, pending: true, profileId: profile.id, displayName: profile.displayName, riotId: riotId(profile),
+        });
+        continue;
+      }
       const attemptCount = row.attemptCount + 1;
       const message = truncateError(error);
       const shouldNotify =
@@ -238,11 +300,7 @@ export async function processLzyumiRefreshQueue(limit: number) {
         !row.notifiedAt;
 
       const finalized = await prisma.lzyumiRefreshQueue.updateMany({
-        where: {
-          id: row.id,
-          status: "PROCESSING",
-          lastAttemptAt: claimStartedAt,
-        },
+        where: claim,
         data: {
           status: "FAILED",
           attemptCount,
@@ -288,8 +346,8 @@ export async function getLzyumiRefreshQueueSnapshot() {
         },
       },
     }),
-    prisma.lzyumiRefreshQueue.count({ where: { status: "PENDING" } }),
-    prisma.lzyumiRefreshQueue.count({ where: { status: "PROCESSING" } }),
+    prisma.lzyumiRefreshQueue.count({ where: { status: { in: ["PENDING", "WAITING"] } } }),
+    prisma.lzyumiRefreshQueue.count({ where: { status: { in: ["PROCESSING", "VERIFYING"] } } }),
   ]);
 
   return {

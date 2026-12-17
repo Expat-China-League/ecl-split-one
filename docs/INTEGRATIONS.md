@@ -236,7 +236,7 @@ All selectors are server-side and default to the existing paths. Keep them off u
 | Setting | Scope and behavior |
 | --- | --- |
 | `ECL_FACTS_WORKER_ROLE` | `combined` preserves the existing worker. `reports-only` keeps report polling and configured brokers on the current owner and skips profile refresh claims. `verified-refresh` claims only enabled profile refresh jobs and never starts a browser or a broker. The usual ECL job credential and refresh flags still apply. |
-| `ECL_FACTS_SCHEDULED_SOURCE` | `legacy` keeps the current account and scheduled refresh path. `verified` selects server-side reads for that path with a 30-second budget. |
+| `ECL_FACTS_SCHEDULED_SOURCE` | `legacy` keeps the current account and scheduled refresh path. `verified` selects server-side reads for that path with a shared 90-second read budget. |
 | `ECL_FACTS_OWNER_READ` | `legacy` keeps the stored owner profile. `cached` enables the local read-only profile rehearsal below. |
 | `ECL_FACTS_COMPATIBILITY` | `legacy` preserves remaining reads. `isolated` is a negative rehearsal that returns unavailable for unsupported web reads, including account binding, browser lookup, signing, custom match discovery and missing report evidence. It does not disable independent worker or administrative write paths. |
 
@@ -247,6 +247,16 @@ Pin the approved source and transport with `ECL_FACTS_SOURCE` and `ECL_FACTS_TRA
 Each section must match both pins and carry a fresh classification and an observation less than five minutes old, with no future timestamps. ECL rechecks the oldest observation age when finalizing a worker job.
 
 The reader checks the bound player, server, full name and tag, fresh profile, Solo rank and both complete history windows. A missing Flex rank is accepted only when the verified Flex window explicitly contains zero games and no previous Flex evidence would be lost. Viewer and scheduled refreshes keep the previous snapshot intact on ambiguous transitions. They never invent a rank or give an old rank a new observation time. It displays at most 20 cards per queue and records the oldest section observation. Recent aggregates are explicitly unavailable on this projection. Missing evidence, an expired lease, or an identity or version conflict prevents replacement. There is no automatic retry through the old source. ECL retains claim, authorization, write and replay checks.
+
+### Verified refresh timing and recovery
+
+A verified scheduled batch shares one 90-second budget, including discovery. The reader keeps its final second for completion. The affected route handlers declare a 120-second execution ceiling to leave headroom. Validate actual hosting support before enabling the selector. Direct account and admin calls share the read policy. An admin batch reports unstarted profiles separately. Only the durable scheduled queue resumes interrupted attempts. The dedicated viewer and owner worker continues to use the lease on its claim.
+
+The scheduled queue claims a due row as `VERIFYING` and sets a reclaim time 100 seconds after claim. An unfinished read becomes `WAITING` with the applicable retry time. The next authenticated job invocation can resume eligible work. A terminated process can leave its claim until the reclaim time. Neither state increments the failure count or triggers a notification. A refusal, invalid evidence or unavailable source still follows the existing failure policy. Results distinguish pending and skipped rows from refreshed and failed rows.
+
+A stable attempt produces two distinct keys sharing an opaque digest. The receiving service must support associating a late second request with the original work. The scheduled client requires the exact version listed for each section on its receipt. It also rechecks identity, permissions, freshness and the current queue claim. It never grants additional time to stale observations. If a manual write already supplied a fresh profile, discovery of that queued retry clears it without requesting data. Validate scheduler cadence against the five-minute freshness window. No recurring invocation is installed here.
+
+Before restoring the legacy selector, drain verified continuations or account for them explicitly. The legacy processor will not pick up `WAITING` or `VERIFYING` rows. Reconcile outstanding jobs before retiring verified access.
 
 For a rehearsal, drain refresh claims on the combined worker, switch that owner to `reports-only`, then start one `verified-refresh` worker. Leave custom reports and brokers on their existing owner. Exercise the scheduled selector separately. To roll back, stop verified claims, drain or expire outstanding leases, restore `combined` on the original owner, and restore each changed web selector to `legacy`. Never turn ranked cards into custom report evidence.
 

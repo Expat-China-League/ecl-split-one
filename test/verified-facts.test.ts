@@ -31,6 +31,10 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
   const time = new Date(Date.now() - 10_000);
   const profile = "/v1/players/uid-001";
   let soloOnly = false;
+  const started = Date.now();
+  let now = started;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now);
   const transport = t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
     assert.doesNotMatch(String(options.body), /local-only|Synthetic/);
     const url = new URL(input);
@@ -45,6 +49,7 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
       });
     }
     const queue = url.searchParams.get("queue");
+    if (queue === "flex") now = started + elapsed;
     const size = soloOnly && queue === "flex" ? 0 : 1;
     return Response.json({
       source: "approved", transport: "direct",
@@ -119,6 +124,14 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
   prior = cold;
   assert.equal((await refreshAccountProfileStats(account)).ok, true);
   assert.equal(writes, 1);
+
+  // Replay the formerly rejected late section under a controlled process clock.
+  for (const ms of [29_000, 31_190, 39_109, 88_999, 89_000]) {
+    elapsed = ms;
+    now = started;
+    if (ms < 89_000) assert.ok(await readVerifiedReplacement(account));
+    else await assert.rejects(readVerifiedReplacement(account), { code: "deadline" });
+  }
 });
 
 test("an isolated report never turns missing custom evidence into a new lookup or submission", async t => {

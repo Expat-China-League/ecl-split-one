@@ -67,6 +67,63 @@ function fixture({ change = x => x, lose = false, failure, area = target, overri
   return { sends, read: verifiedClient(config, fetchImpl) };
 }
 
+test("deferred lookups keep both keys, honor the later poll time and recover without a new intent", async t => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let deferred = true;
+  const { sends, read } = fixture({ change(value, path) {
+    if (deferred && path === "/v1/lookups") {
+      value.retryAfterMs = value.id === "solo" ? 150_000 : 210_000;
+    }
+    return value;
+  } });
+  const scheduled = { ...job, paired: true };
+  await assert.rejects(read(scheduled), { code: "deadline", retryAt: now + 210_000 });
+  assert.equal(sends.length, 2);
+  deferred = false;
+  await read({ ...scheduled, leaseExpiresAt: new Date(now + 300_000).toISOString() });
+  const posts = sends.filter(s => s.init.method === "POST").map(s => s.init.headers["Idempotency-Key"]);
+  assert.equal(posts.length, 4);
+  assert.equal(new Set(posts).size, 2);
+  assert.deepEqual(posts.slice(0, 2), posts.slice(2));
+  assert.match(posts[0], /^pair1\.[0-9a-f]{64}\.solo$/);
+  assert.equal(posts[1], posts[0].replace(/solo$/, "flex"));
+  await read({ ...scheduled, id: "separate" });
+  assert.notEqual(sends.filter(s => s.init.method === "POST")[4].init.headers["Idempotency-Key"], posts[0]);
+});
+
+test("a scheduled pair rejects later section revisions even while fresh", async () => {
+  for (const queue of ["all", "solo", "flex"]) {
+    const { read } = fixture({ change(value) {
+      if (value.section && value.coverage.queue === queue) value.version++;
+      return value;
+    } });
+    await assert.rejects(read({ ...job, paired: true }), { code: "invalid_evidence" });
+    await read(job);
+  }
+});
+
+test("a pending sibling cannot mask withdrawal and cancellation stops status polling", async () => {
+  const refused = fixture({ change(value, path) {
+    if (path === "/v1/lookups") {
+      value.retryAfterMs = 200_000;
+      if (value.id === "flex") value.state = "withdrawn";
+    }
+    return value;
+  } });
+  await assert.rejects(refused.read(job), { code: "withdrawn" });
+  const controller = new AbortController();
+  const cancelled = fixture({ change(value, path) {
+    if (path === "/v1/lookups") {
+      value.retryAfterMs = 10_000;
+      if (value.id === "flex") controller.abort();
+    }
+    return value;
+  } });
+  await assert.rejects(cancelled.read({ ...job, signal: controller.signal }), { code: "deadline" });
+  assert.equal(cancelled.sends.length, 2);
+});
+
 test("role isolation keeps reports, refresh claims and browser startup independent", () => {
   assert.deepEqual(workerRole({}), { reports: true, refresh: true, verified: false });
   assert.deepEqual(workerRole({ ECL_FACTS_WORKER_ROLE: "verified-refresh" }), { reports: false, refresh: true, verified: true });

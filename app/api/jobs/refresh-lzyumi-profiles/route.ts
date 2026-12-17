@@ -7,8 +7,10 @@ import {
   getLzyumiRefreshQueueSnapshot,
   processLzyumiRefreshQueue,
 } from "@/lib/lzyumi-refresh-queue";
+import { verifiedDeadline } from "@/lib/verified-refresh-budget";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 export const preferredRegion = ["sin1", "hkg1", "nrt1", "icn1"];
 
 const DEFAULT_BATCH_LIMIT = 25;
@@ -38,13 +40,16 @@ export async function GET(request: Request) {
   }
 
   try {
+    const deadline = verifiedDeadline();
     const batchLimit = getBatchLimit(request);
     const enqueued = await enqueueDueLzyumiRefreshes(batchLimit);
-    const results = await processLzyumiRefreshQueue(batchLimit);
+    const results = await processLzyumiRefreshQueue(batchLimit, deadline, request.signal);
     const queue = await getLzyumiRefreshQueueSnapshot();
 
-    const refreshed = results.filter((result) => result.ok).length;
-    const failed = results.length - refreshed;
+    const pending = results.filter(result => "pending" in result && result.pending).length;
+    const skipped = results.filter(result => result.ok && "skipped" in result && result.skipped).length;
+    const refreshed = results.filter(result => result.ok).length - skipped;
+    const failed = results.length - refreshed - skipped - pending;
 
     return NextResponse.json({
       ok: true,
@@ -53,6 +58,8 @@ export async function GET(request: Request) {
       enqueued,
       selected: results.length,
       refreshed,
+      skipped,
+      pending,
       failed,
       queue,
       results,
