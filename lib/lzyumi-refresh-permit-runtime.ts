@@ -22,6 +22,7 @@ import { LzyumiBrowserContractError } from "@/lib/lzyumi-browser-contract";
 import { replaceLzyumiSnapshotIfCurrent } from "@/lib/lzyumi-snapshot-write";
 import type { LzyumiOwnerRefreshFailureCode } from "@/lib/lzyumi-refresh-observability";
 import { resolveBooleanFeatureFlag } from "@/lib/feature-flags";
+import { allowsCompatibilityRead } from "@/lib/verified-facts-policy";
 
 const DEFAULT_LZYUMI_BROWSER_BASE = "https://a.2025lol.top/lzyumi/lol";
 
@@ -282,6 +283,9 @@ export async function issueLzyumiRefreshPermit({
   now?: Date;
   database?: typeof prisma;
 }): Promise<LzyumiRefreshPermitIssueResult> {
+  if (!allowsCompatibilityRead()) {
+    throw new LzyumiRefreshPermitConfigurationError("Browser profile refresh is unavailable.");
+  }
   const requester = await database.accountProfile.findUnique({
     where: { userId: requesterUserId },
     select: { id: true },

@@ -8,6 +8,7 @@ import {
   processLzyumiRefreshQueue,
 } from "@/lib/lzyumi-refresh-queue";
 import { verifiedDeadline } from "@/lib/verified-refresh-budget";
+import { allowsProfileRefresh, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -38,6 +39,7 @@ export async function GET(request: Request) {
   if (isUnauthorized(request)) {
     return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
+  if (!allowsProfileRefresh()) return unsupportedRead();
 
   try {
     const deadline = verifiedDeadline();

@@ -5,6 +5,7 @@ import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
 import { prisma } from "@/lib/prisma";
 import { canStartVerifiedRead, verifiedDeadline } from "@/lib/verified-refresh-budget";
+import { allowsProfileRefresh, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -28,6 +29,7 @@ function parseLimit(value: unknown) {
 export async function POST(request: Request) {
   const authorization = await authorizeAdminRequest(request, { mutation: true });
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
+  if (!allowsProfileRefresh()) return unsupportedRead();
 
   let body: RefreshRequestBody = {};
 

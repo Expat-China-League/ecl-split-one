@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +16,7 @@ export async function GET(request: NextRequest) {
   if (unauthorized(request)) {
     return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   const staleBefore = new Date(Date.now() - STALE_HOURS * 60 * 60 * 1000);
 
