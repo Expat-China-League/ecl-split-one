@@ -37,7 +37,11 @@ function truncateError(error: unknown) {
   return message.slice(0, 1000);
 }
 
-function activeProfileWhere(staleBefore: Date): Prisma.AccountProfileWhereInput {
+function staleSnapshot(staleBefore: Date): Prisma.AccountProfileWhereInput {
+  return { OR: [{ lzyumiLastLookupAt: null }, { lzyumiLastLookupAt: { lt: staleBefore } }] };
+}
+
+function activeProfileWhere(staleBefore: Date, now: Date): Prisma.AccountProfileWhereInput {
   const activeAfter = cutoffDate(INACTIVE_AFTER_DAYS);
 
   return {
@@ -58,19 +62,14 @@ function activeProfileWhere(staleBefore: Date): Prisma.AccountProfileWhereInput 
         },
       },
     ],
+    // Pending and failed work is already scheduled. The consumer claims it
+    // when due. Rediscovery must never move a retry or lease ahead of time.
     AND: [
+      staleSnapshot(staleBefore),
       {
         OR: [
-          { lzyumiLastLookupAt: null },
-          { lzyumiLastLookupAt: { lt: staleBefore } },
-          {
-            lzyumiRefreshQueue: {
-              is: {
-                status: { in: ["PENDING", "FAILED"] },
-                nextAttemptAt: { lte: new Date() },
-              },
-            },
-          },
+          { lzyumiRefreshQueue: { is: null } },
+          { lzyumiRefreshQueue: { is: { status: "SUCCEEDED", nextAttemptAt: { lte: now } } } },
         ],
       },
     ],
@@ -78,9 +77,10 @@ function activeProfileWhere(staleBefore: Date): Prisma.AccountProfileWhereInput 
 }
 
 export async function enqueueDueLzyumiRefreshes(limit: number) {
-  const staleBefore = new Date(Date.now() - LZYUMI_REFRESH_INTERVAL_MS);
+  const nextAttemptAt = new Date();
+  const staleBefore = new Date(nextAttemptAt.getTime() - LZYUMI_REFRESH_INTERVAL_MS);
   const profiles = await prisma.accountProfile.findMany({
-    where: activeProfileWhere(staleBefore),
+    where: activeProfileWhere(staleBefore, nextAttemptAt),
     orderBy: [
       { lzyumiLastLookupAt: "asc" },
       { updatedAt: "asc" },
@@ -93,12 +93,14 @@ export async function enqueueDueLzyumiRefreshes(limit: number) {
   });
 
   const profileIds = profiles.map((profile) => profile.id);
-  const nextAttemptAt = new Date();
   const [updated, created] = await prisma.$transaction([
     prisma.lzyumiRefreshQueue.updateMany({
       where: {
         profileId: { in: profileIds },
-        status: { not: "PROCESSING" },
+        // Recheck after discovery in case another scheduler has already run.
+        status: "SUCCEEDED",
+        nextAttemptAt: { lte: nextAttemptAt },
+        profile: { is: staleSnapshot(staleBefore) },
       },
       data: {
         status: "PENDING",
