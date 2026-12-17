@@ -8,6 +8,38 @@ import { localCustomApi, ref, sample } from "./support/custom-fixture";
 
 const { classifyLzyumiDetailRoster } = createRequire(import.meta.url)("../report-engine/lzyumi-detail-roster.cjs");
 
+test("opaque report keys stay local, case-sensitive and unique across game bindings", async t => {
+  const {origin,token,requests,responses} = await localCustomApi(t);
+  const prefix = "01Ab+/".repeat(3) + "XYZ";
+  const gameId = prefix + "Q==";
+  const {input,history,detail} = sample(origin,token,31);
+  const binding = {...input.gameBindings[0], gameId};
+  const run = (gameBindings: typeof input.gameBindings, reportedGameIds: string[] = []) =>
+    prepareCustomReport({...input, gameBindings, job:{...input.job,reportedGameIds}});
+  for (const last of "AQgw") {
+    const key = prefix + last + "==";
+    assert.equal(Buffer.from(key,"base64").toString("base64"),key);
+    responses.push(history,detail);
+    const report = await run([{...binding,gameId:key}], [key.replace("A","a")]);
+    assert.deepEqual([report.gameId,report.game.gameId,report.detail.data.gameId],[key,key,key]);
+    assert.equal(requests.at(-1),"/v1/games/"+detail.id+"/custom-detail");
+  }
+  for (const previous of [gameId," "+gameId+" "]) {
+    responses.push(history);
+    await assert.rejects(run([binding],[previous]),{code:"already_reported"});
+  }
+  for (const alias of [{...binding,id:ref()},{...binding,gameId:prefix+"A=="}]) {
+    responses.push(history);
+    await assert.rejects(run([binding,alias]),{code:"binding"});
+  }
+  for (const invalid of ["0","00123"," "+gameId,gameId+"\n",gameId.replace("+"," "),
+    gameId.replace("/","\u0000"),gameId.replace("/","_"),prefix+"B==",prefix+"QA=",prefix+"Q=",prefix+"==="]) {
+    responses.push(history);
+    await assert.rejects(run([{...binding,gameId:invalid}]),{code:"binding"});
+  }
+  assert.equal(responses.length,0);
+});
+
 test("custom fixture prepares a complete report only from bound ECL evidence", async t => {
   const {origin,token,requests,responses} = await localCustomApi(t);
   const env = process.env;

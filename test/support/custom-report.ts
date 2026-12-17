@@ -12,6 +12,17 @@ type Fixture = CustomSample & {
   gameBindings: { chinaServerId: number; id: string; gameId: string }[];
 };
 
+// Keep the original case and padding. Canonical base64 for a 16-byte key
+// has two padding characters and four unused bits in its last symbol.
+function validGameKey(value: string) {
+  return text(value) && (/^[1-9]\d*$/.test(value) || /^[A-Za-z0-9+/]{21}[AQgw]==$/.test(value));
+}
+
+function reportedKey(value: string) {
+  const key = value.trim();
+  return /^\d+$/.test(key) ? key.replace(/^0+(?=\d)/, "") : key;
+}
+
 function roster(input: Fixture) {
   const {job, playerBindings} = input;
   const {players} = job.session;
@@ -78,10 +89,10 @@ export async function prepareCustomReport(fixture: Fixture) {
   // must never become an alternate key for the same game.
   const links = gameBindings.filter(b => b.id === card.id);
   check(links.length === 1 && links[0].chinaServerId === owner.chinaServerId &&
-    text(links[0].gameId) && /^[1-9]\d*$/.test(links[0].gameId) &&
+    gameBindings.every(b => validGameKey(b.gameId)) &&
     gameBindings.filter(b => b.gameId === links[0].gameId).length === 1, "binding");
   const gameId = links[0].gameId;
-  check(!job.reportedGameIds.some(id => id.trim().replace(/^0+(?=\d)/, "") === gameId), "already_reported");
+  check(!job.reportedGameIds.some(id => reportedKey(id) === gameId), "already_reported");
   const started = china(instant(card.startedAt));
   // The existing report parser takes its year from the ready session.
   check(started.slice(0, 4) === china(session).slice(0, 4), "session_time");

@@ -78,6 +78,8 @@ test("Game Finder scores authorized custom games independently by China date and
       await reject("unavailable",request,games(midnight,later),table(midnight),status);
     }
     await reject("invalid_evidence",request,{...games(midnight),section:"history"});
+    // Only anonymous references belong in search results or detail URLs.
+    await reject("invalid_evidence",request,games({...midnight,id:"01Ab+/".repeat(3)+"XYZQ=="}));
     await reject("invalid_evidence",request,games(midnight),{...table(midnight),visibility:"private"});
     await reject("invalid_evidence",request,games(midnight),{...table(midnight),data:{...detail.data,kind:"MATCHED_GAME"}});
     await reject("binding",{...request,playerBindings:playerBindings.slice(1)},games(midnight),table(midnight));
