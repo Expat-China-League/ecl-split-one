@@ -1117,6 +1117,40 @@ test("owner refresh derives the target without KOOK linkage and protects job sta
   })).status, "queued");
 });
 
+test("owner and viewer submissions leave one pending owner job in either transaction order", async () => {
+  for (const ownerFirst of [true, false]) {
+    const database = new ViewerRefreshFakeDatabase();
+    const owner = () => enqueueLzyumiOwnerRefresh({
+      requesterUserId: "target-user", policy: readLzyumiOwnerRefreshPolicy(ownerEnvironment),
+      now, database: database as never,
+    });
+    const viewer = () => enqueueLzyumiViewerRefresh({
+      requesterUserId: "viewer-one-user", targetProfileId: targetId, policy, now, database: database as never,
+    });
+    const [first, second] = await Promise.all(ownerFirst ? [owner(), viewer()] : [viewer(), owner()]);
+    const [own, view] = ownerFirst ? [first, second] : [second, first];
+    assert.ok(own.status === "queued" && view.status !== "rejected");
+    const pending = database.jobs.filter(job => job.status === "PENDING");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].id, own.jobId);
+    assert.equal(pending[0].requesterProfileId, targetId);
+    assert.equal(pending[0].targetProfileId, targetId);
+    if (ownerFirst) {
+      assert.equal(view.status, "deduplicated");
+      assert.equal(view.jobId, own.jobId);
+      assert.equal(database.jobs.length, 1);
+    } else {
+      assert.equal(database.jobs.length, 2);
+      assert.equal(view.status, "queued");
+      assert.notEqual(view.jobId, own.jobId);
+      const superseded = database.jobs.find(job => job.id === view.jobId);
+      assert.equal(superseded?.requesterProfileId, viewerOneId);
+      assert.equal(superseded?.status, "CANCELLED");
+      assert.equal(superseded?.terminalCode, "SNAPSHOT_SUPERSEDED");
+    }
+  }
+});
+
 test("owner requests replace pending viewer work while retaining its quota history", async () => {
   const database = new ViewerRefreshFakeDatabase();
   const viewer = await enqueueLzyumiViewerRefresh({
