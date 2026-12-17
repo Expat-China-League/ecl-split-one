@@ -1,7 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { bindingKey, inspectGeneralProjection, verifiedClient, verifiedWorkerClient, verifiedWriter, workerRole } = require("../verified-facts.cjs");
+const { bindingKey, inspectGeneralProjection, inspectWindowProjection, verifiedClient, verifiedWorkerClient, verifiedWriter, workerRole } = require("../verified-facts.cjs");
 const { processViewerRefreshJob, projectViewerRefreshSnapshot } = require("../viewer-refresh-worker.cjs");
 
 const target = {
@@ -101,6 +101,66 @@ test("a scheduled pair rejects later section revisions even while fresh", async 
     await assert.rejects(read({ ...job, paired: true }), { code: "invalid_evidence" });
     await read(job);
   }
+});
+
+test("a selective history cannot replace a default window, including an empty Flex result", async () => {
+  for (const level of [fact => fact, fact => fact.coverage, fact => fact.data]) {
+    for (const selection of [
+      { filter: "champion" }, { filter: "MVP" }, { filter: null }, { selector: "targeted" },
+      { selector: "default" }, { selector: null }, { champion: "Sample" }, { champion: 0 },
+    ]) {
+      const input = generalInput();
+      Object.assign(level(input.history), selection);
+      const result = inspectGeneralProjection(input);
+      assert.equal(result.status, "incompatible");
+      assert.equal(result.reason, "invalid_coverage");
+
+      for (const queue of ["solo", "flex"]) {
+        const { read } = fixture({ change(fact) {
+          if (queue === "flex") soloOnly(fact);
+          if (fact.section === "history" && fact.coverage.queue === queue) Object.assign(level(fact), selection);
+          return fact;
+        } });
+        await assert.rejects(read({ ...job, paired: queue === "solo" }), { code: "invalid_coverage" });
+      }
+    }
+  }
+});
+
+test("default history accepts card champions and leaves profile metadata alone", async () => {
+  const defaults = { filter: "default", champion: null, extra: "metadata" };
+  function annotate(fact) {
+    if (fact.section === "history" || fact.section === "profile") {
+      for (const level of [fact, fact.coverage, fact.data]) {
+        Object.assign(level, fact.section === "history" ? defaults : { filter: "other", selector: "profile", champion: "Sample" });
+      }
+    }
+    return fact;
+  }
+  const { read } = fixture({ change: annotate });
+  const { queues } = await read(job);
+  for (const queue of [queues.SOLO_DUO, queues.FLEX]) assert.equal(queue.value.data[0].championId, "Sample");
+
+  const input = generalInput();
+  annotate(input.profile);
+  annotate(input.history);
+  for (const queue of ["solo", "flex"]) {
+    input.history.coverage.queue = queue;
+    for (const game of input.history.data.games) game.queue = queue;
+    assert.equal(inspectWindowProjection(input, queue).status, "compatible");
+    input.history.data.selector = { champion: "Sample" };
+    assert.equal(inspectWindowProjection(input, queue).reason, "invalid_coverage");
+    delete input.history.data.selector;
+  }
+});
+
+test("a targeted Solo receipt fails even when Flex polling is deferred", async () => {
+  const { read } = fixture({ change(fact) {
+    if (fact.state === "pending" && fact.id === "flex") fact.retryAfterMs = 300_000;
+    if (fact.section === "history") fact.coverage.selector = "targeted";
+    return fact;
+  } });
+  await assert.rejects(read({ ...job, paired: true }), { code: "invalid_coverage" });
 });
 
 test("a pending sibling cannot mask withdrawal and cancellation stops status polling", async () => {

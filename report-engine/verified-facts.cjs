@@ -83,6 +83,15 @@ function validateFact(fact, section, { source, transport, playerId, server }) {
     && fact.visibility === "ecl" && fact.data?.verified === true && typeof fact.observedAt === "string"
     && Number.isFinite(Date.parse(fact.observedAt)));
   requireValue(fact.id === playerId && fact.data.server === server, "identity_mismatch");
+  if (section === "history") {
+    // Validate each receipt before a pending sibling can defer the pair.
+    // Individual games have their own champion fields.
+    for (const scope of [fact, fact.coverage, fact.data]) {
+      requireValue(scope && !Object.hasOwn(scope, "selector")
+        && (!Object.hasOwn(scope, "filter") || scope.filter === "default")
+        && (!Object.hasOwn(scope, "champion") || scope.champion === null), "invalid_coverage");
+    }
+  }
 }
 
 function validateProfileName(profile, fullName) {
