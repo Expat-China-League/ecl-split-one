@@ -269,6 +269,27 @@ export async function GET(request: Request) {
     }
 
     const view = requestedView as AccountProfileView;
+    const ownerRead = process.env.ECL_FACTS_OWNER_READ ?? "legacy";
+    if (view === "profile" && ownerRead !== "legacy") {
+      const url = new URL(request.url);
+      const origin = request.headers.get("origin");
+      const site = request.headers.get("sec-fetch-site");
+      if ((origin !== null && origin !== url.origin) || (site !== null && site !== "same-origin")) {
+        return NextResponse.json({ message: "Forbidden" }, {
+          status: 403, headers: { "Cache-Control": "private, no-store" },
+        });
+      }
+      if (ownerRead !== "cached" || !["test", "development"].includes(process.env.NODE_ENV)
+        || url.searchParams.size !== 1) return unsupportedRead();
+      try {
+        const { readVerifiedOwnerProfile } = await import("@/lib/verified-owner-profile");
+        const profile = await readVerifiedOwnerProfile(account.id);
+        return NextResponse.json({ profile }, { headers: { "Cache-Control": "private, no-store" } });
+      } catch {
+        return unsupportedRead();
+      }
+    }
+
     const profile = await trace.phase("database.profile", async () => {
       const where = { userId: account.id };
 
