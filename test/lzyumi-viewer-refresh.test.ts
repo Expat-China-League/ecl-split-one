@@ -806,6 +806,50 @@ test("worker claim is single-attempt and success atomically replaces the snapsho
   assert.equal(replay.terminalCode, "SNAPSHOT_REPLACED");
 });
 
+test("verified Solo-only viewer writes preserve previous Flex evidence and ambiguous snapshots", async () => {
+  for (const prior of ["cold", "solo", "placeholder", "rank", "games", "unknown", "contradiction", "id-only", "duplicate"]) {
+    const database = new ViewerWorkerFakeDatabase();
+    const profile = database.profile;
+    if (prior !== "cold") {
+      profile.lzyumiLastLookupAt = new Date("2026-11-30T00:00:00Z");
+      const rows: unknown[] = [{ type: "Solo/Duo", tier: "GOLD" }];
+      if (prior === "rank") rows.push({ type: "Flex", tier: "DIAMOND" });
+      if (prior === "placeholder") rows.push({ type: "S15灵活排位", tier: "-", wins: 0, losses: 0 });
+      profile.lzyumiRawProfile = { battleInfo: { mapOneInfoList: rows } };
+      profile.lzyumiRankedGames = prior === "unknown" ? {} : { flexGames: prior === "games" ? [{ championId: 2 }] : [] };
+    }
+    const before = structuredClone(profile);
+    const claim = await claimNextLzyumiViewerRefreshJob({
+      now, leaseMs: 5 * minute, maxConcurrentJobs: 1, database: database as never,
+    });
+    assert.ok(claim);
+    const snapshot = { ...viewerWorkerSnapshot(), observedAt: now.toISOString() };
+    snapshot.flexResponse.data = [];
+    const rows = snapshot.profileResponse.battleInfo.mapOneInfoList;
+    rows[0].type = "Solo/Duo";
+    if (prior === "contradiction") snapshot.flexResponse.data = viewerWorkerSnapshot().flexResponse.data;
+    if (prior === "id-only") Object.assign(snapshot.flexResponse, { data: [{ gameId: "flex-game" }] });
+    if (prior === "duplicate") rows.push({ ...rows[0] });
+    const finalize = () => finalizeLzyumiViewerRefreshJob({
+      now: new Date(now.getTime() + minute), database: database as never,
+      input: { jobId: claim.id, leaseToken: claim.leaseToken, outcome: {
+        status: "SUCCEEDED", expectedTarget: claim.target, snapshot,
+      } },
+    });
+    const result = await finalize();
+    assert.deepEqual(await finalize(), { ...result, replayed: true });
+    if (["cold", "solo", "placeholder"].includes(prior)) {
+      assert.equal(result.terminalCode, "SNAPSHOT_REPLACED");
+      assert.equal(profile.currentRank, "EMERALD II");
+      assert.equal(profile.lzyumiLastLookupAt?.valueOf(), now.valueOf());
+      assert.deepEqual((profile.lzyumiRankedGames as { flexGames: unknown[] }).flexGames, []);
+    } else {
+      assert.equal(result.terminalCode, "PROVIDER_UNAVAILABLE");
+      assert.deepEqual(profile, before);
+    }
+  }
+});
+
 test("a verified refresh uses the oldest source observation and rejects impossible or regressing clocks", async () => {
   for (const observedAt of [
     "2026-12-02T23:56:01Z", "2026-12-02T23:56:00Z", "2026-12-02T20:00:00Z",
@@ -814,6 +858,10 @@ test("a verified refresh uses the oldest source observation and rejects impossib
     const database = new ViewerWorkerFakeDatabase();
     const prior = new Date("2026-11-30T00:00:00Z");
     database.profile.lzyumiLastLookupAt = prior;
+    const snapshot = { ...viewerWorkerSnapshot(), observedAt };
+    const rows = snapshot.profileResponse.battleInfo.mapOneInfoList;
+    rows[0].type = "Solo/Duo";
+    rows.push({ ...rows[0], type: "Flex" });
     const claim = await claimNextLzyumiViewerRefreshJob({
       now, leaseMs: 5 * minute, maxConcurrentJobs: 1, database: database as never,
     });
@@ -821,7 +869,7 @@ test("a verified refresh uses the oldest source observation and rejects impossib
     const result = await finalizeLzyumiViewerRefreshJob({
       now: new Date(now.getTime() + minute), database: database as never,
       input: { jobId: claim.id, leaseToken: claim.leaseToken, outcome: {
-        status: "SUCCEEDED", expectedTarget: claim.target, snapshot: { ...viewerWorkerSnapshot(), observedAt },
+        status: "SUCCEEDED", expectedTarget: claim.target, snapshot,
       } },
     });
     const accepted = observedAt === "2026-12-02T23:56:01Z";

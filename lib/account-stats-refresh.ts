@@ -10,13 +10,15 @@ import {
 } from "@/lib/lzyumi";
 import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
 import {
+  canReplaceWithSoloOnly,
   hasLzyumiRecentStatData,
+  verifiedRankScope,
   normalizeLzyumiRankedGames,
   toStoredLzyumiProfileSnapshot,
   toStoredLzyumiRecentStatSnapshot,
   validateLzyumiSnapshotIdentity,
 } from "@/lib/lzyumi-snapshot";
-import { replaceLzyumiSnapshotIfCurrent } from "@/lib/lzyumi-snapshot-write";
+import { lzyumiSnapshotWriteWhere, replaceLzyumiSnapshotIfCurrent } from "@/lib/lzyumi-snapshot-write";
 import { prisma } from "@/lib/prisma";
 
 export const LZYUMI_REFRESH_INTERVAL_MS = 1000 * 60 * 60 * 12;
@@ -116,6 +118,18 @@ export async function refreshAccountProfileStats(profile: RefreshableProfile) {
       : null;
     if (!fresh) {
       return { ok: false, profileId: profile.id, message: "Verified player evidence is unavailable." };
+    }
+    const scope = verifiedRankScope(fresh.rawProfile, { data: fresh.rankedGames.flexGames });
+    if (scope === "invalid") return { ok: false, profileId: profile.id, message: "Invalid verified rank evidence." };
+    if (scope === "solo") {
+      const previous = await prisma.accountProfile.findFirst({
+        where: lzyumiSnapshotWriteWhere(profile),
+        select: { lzyumiRawProfile: true, lzyumiRankedGames: true, lzyumiLastLookupAt: true },
+      });
+      if (!previous) return { ok: true, profileId: profile.id, skipped: true, reason: "concurrent-refresh" as const };
+      if (!canReplaceWithSoloOnly(previous)) {
+        return { ok: false, profileId: profile.id, message: "Verified Flex evidence is insufficient for replacement." };
+      }
     }
     const replaced = await replaceLzyumiSnapshotIfCurrent({
       database: prisma, target: profile,

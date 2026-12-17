@@ -5,6 +5,8 @@ import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
 import { LzyumiBrowserContractError } from "@/lib/lzyumi-browser-contract";
 import { prisma } from "@/lib/prisma";
 import {
+  canReplaceWithSoloOnly,
+  verifiedRankScope,
   resolveLzyumiSnapshotRefresh,
   shouldRefreshLzyumiSnapshots,
 } from "@/lib/lzyumi-snapshot";
@@ -642,6 +644,19 @@ export async function finalizeLzyumiViewerRefreshJob({
       return {
         status: "FAILED",
         terminalCode,
+        targetProfileId: job.target_profile_id,
+        replayed: false,
+      };
+    }
+
+    const scope = snapshot.observedAt === undefined
+      ? "legacy"
+      : verifiedRankScope(snapshot.profileResponse, snapshot.flexResponse);
+    if (scope === "invalid" || (scope === "solo" && !canReplaceWithSoloOnly(target!))) {
+      await terminalizeJob(transaction, job.id, "FAILED", "PROVIDER_UNAVAILABLE", now);
+      return {
+        status: "FAILED",
+        terminalCode: "PROVIDER_UNAVAILABLE",
         targetProfileId: job.target_profile_id,
         replayed: false,
       };

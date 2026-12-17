@@ -156,6 +156,58 @@ test("refresh binds both ranked sections on each server, keeps observation age a
   }
 });
 
+function soloOnly(fact) {
+  if (fact.section === "profile") fact.data.ranks.pop();
+  if (fact.coverage?.queue === "flex") {
+    fact.data.games = [];
+    fact.coverage.observed = fact.coverage.total = 0;
+  }
+  return fact;
+}
+
+test("an explicitly empty verified Flex window allows a Solo-only viewer snapshot on either server", async () => {
+  for (const chinaServerId of [1, 31]) {
+    const claim = { ...job, target: { ...target, chinaServerId } };
+    const { read } = fixture({ area: claim.target, change: soloOnly });
+    const result = await processViewerRefreshJob({
+      job: claim, lookupProvider: () => read(claim), finalize: async body => body.outcome,
+    });
+    assert.equal(result.status, "SUCCEEDED");
+    const { profileResponse, soloResponse, flexResponse, observedAt } = result.snapshot;
+    assert.deepEqual(profileResponse.battleInfo.mapOneInfoList.map(row => row.type), ["Solo/Duo"]);
+    assert.equal(soloResponse.data.length, 20);
+    assert.deepEqual(flexResponse.data, []);
+    assert.equal(observedAt, observed);
+  }
+});
+
+test("an absent Flex rank never relaxes evidence, coverage or identity checks", async () => {
+  for (const [section, mutate, code = "invalid_evidence"] of [
+    ["all", f => { f.data.ranks = []; }],
+    ["all", f => { f.data.ranks = null; }],
+    ["all", f => { f.data.ranks[0].tier = "-"; }],
+    ["all", f => { f.data.ranks[0].queue = "flex"; }],
+    ["all", f => { f.data.ranks.push(f.data.ranks[0]); }],
+    ["all", f => { f.coverage.observed = 0; }],
+    ["all", f => { f.data.leagueEligible = false; }],
+    ["all", f => { f.data.scoutingTag = "restricted"; }],
+    ["flex", f => { f.coverage.total = 1; }],
+    ["flex", f => { f.coverage.observed = 1; }],
+    ["flex", f => { f.data.games = null; }],
+    ["flex", f => { f.completeness = "partial"; }],
+    ["flex", f => { f.freshness = "stale"; }],
+    ["flex", f => { f.data.playerId = "another"; }, "identity_mismatch"],
+    ["flex", f => { f.data.server = "super"; }, "identity_mismatch"],
+  ]) {
+    const { read } = fixture({ change(fact) {
+      soloOnly(fact);
+      if (fact.coverage?.queue === section) mutate(fact);
+      return fact;
+    } });
+    await assert.rejects(read(job), { code });
+  }
+});
+
 test("missing grants, lease expiry and changed identities fail without requesting a new binding", async () => {
   const { sends, read } = fixture();
   await assert.rejects(read({ ...job, leaseExpiresAt: observed }), { code: "deadline" });

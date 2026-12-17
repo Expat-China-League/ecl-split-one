@@ -288,10 +288,13 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
     const fullName = target.riotName + "#" + target.riotTag;
     validateProfileName(profile, fullName);
     const ranks = profile.data.ranks;
-    requireValue(Array.isArray(ranks) && ranks.length === 2 && new Set(ranks.map(row => row?.queue)).size === 2);
+    requireValue(profile.coverage?.queue === "all" && profile.coverage.observed === 1 && profile.coverage.total === 1
+      && profile.data.leagueEligible !== false && profile.data.scoutingTag === undefined);
+    requireValue(Array.isArray(ranks) && ranks.length >= 1 && ranks.length <= 2
+      && ranks.some(row => row?.queue === "solo") && new Set(ranks.map(row => row?.queue)).size === ranks.length);
     const mapOneInfoList = ranks.map(row => {
-      requireValue(["solo", "flex"].includes(row?.queue) && typeof row.tier === "string"
-        && row.tier.trim() && row.tier.length <= 80 && count(row.lp) && count(row.wins) && count(row.losses));
+      requireValue(["solo", "flex"].includes(row?.queue) && text(row.tier)
+        && row.tier.trim() !== "-" && row.tier.length <= 80 && count(row.lp) && count(row.wins) && count(row.losses));
       return { type: row.queue === "solo" ? "Solo/Duo" : "Flex", tier: row.tier,
         winPoint: row.lp, wins: row.wins, losses: row.losses, total: row.wins + row.losses };
     });
@@ -309,6 +312,9 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
       return { status: "available", value: { code: 1, data: rows.slice(0, 20) } };
     }
 
+    const queues = { SOLO_DUO: history(solo, "solo"), FLEX: history(flex, "flex") };
+    // No Flex rank is coherent only with a verified, explicitly empty Flex window.
+    requireValue(ranks.length === 2 || flex.coverage.total === 0);
     const times = [profile, solo, flex].map(fact => Date.parse(fact.observedAt));
     const oldest = Math.min(...times);
     const previous = target.expectedLastLookupAt === null ? 0 : Date.parse(target.expectedLastLookupAt);
@@ -319,7 +325,7 @@ function verifiedClient(env = process.env, fetchImpl = fetch) {
       observedAt: new Date(oldest).toISOString(),
       resolvedRiotId: profile.data.riotId, openId: target.openId, areaId: target.chinaServerId,
       profile: { code: 1, battleInfo: { mapOneInfoList }, data: [] },
-      queues: { SOLO_DUO: history(solo, "solo"), FLEX: history(flex, "flex") },
+      queues,
       recent: { status: "unavailable", reason: "unsupported" },
     };
   };

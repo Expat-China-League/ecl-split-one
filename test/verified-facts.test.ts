@@ -30,6 +30,7 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
   configure(t, "ECL_FACTS_TOKEN", "x".repeat(40));
   const time = new Date(Date.now() - 10_000);
   const profile = "/v1/players/uid-001";
+  let soloOnly = false;
   const transport = t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
     assert.doesNotMatch(String(options.body), /local-only|Synthetic/);
     const url = new URL(input);
@@ -44,16 +45,17 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
       });
     }
     const queue = url.searchParams.get("queue");
+    const size = soloOnly && queue === "flex" ? 0 : 1;
     return Response.json({
       source: "approved", transport: "direct",
       schemaVersion: "1", availability: "available", completeness: "complete", visibility: "ecl",
       observedAt: time.toISOString(), freshness: "fresh", id: "uid-001", version: 1,
-      section: queue ? "history" : "profile", coverage: { queue: queue ?? "all", observed: 1, total: 1 },
+      section: queue ? "history" : "profile", coverage: { queue: queue ?? "all", observed: size, total: size },
       data: { verified: true, server: "super", ...(queue ? {
-        playerId: "uid-001", games: [{ id: "game-" + queue, queue, champion: "Example", won: false }],
+        playerId: "uid-001", games: size === 0 ? [] : [{ id: "game-" + queue, queue, champion: "Example", won: false }],
       } : {
         riotId: "Synthetic#TEST",
-        ranks: ["solo", "flex"].map(queue => ({ queue, tier: "GOLD", wins: 1, losses: 1, lp: 0 })),
+        ranks: (soloOnly ? ["solo"] : ["solo", "flex"]).map(queue => ({ queue, tier: "GOLD", wins: 1, losses: 1, lp: 0 })),
       }) },
     });
   });
@@ -72,6 +74,51 @@ test("a scheduled refresh replaces one coherent snapshot only through an indepen
   assert.equal(snapshot.recentStat, null);
   await assert.rejects(readVerifiedReplacement({ ...account, openId: "moved" }), { code: "identity_mismatch" });
   assert.equal(transport.mock.callCount(), 5);
+
+  soloOnly = true;
+  const solo = await readVerifiedReplacement(account);
+  assert.ok(solo);
+  assert.deepEqual(solo.rankedGames.flexGames, []);
+  assert.equal(solo.rankedGames.soloGames.length, 1);
+  const { getLzyumiRankRows } = await import("../lib/hub-profile");
+  const ranks = getLzyumiRankRows(solo.rawProfile);
+  assert.equal(ranks.solo?.tier, "GOLD");
+  assert.equal(ranks.flex, null);
+
+  // Exercise the scheduled writer with a version-bound read and a synthetic database.
+  configure(t, "ECL_FACTS_SCHEDULED_SOURCE", "verified");
+  const cold = { lzyumiRawProfile: null, lzyumiRankedGames: null, lzyumiLastLookupAt: null };
+  let prior: object | null = cold;
+  let writes = 0;
+  const expected = { ...account };
+  const database = { accountProfile: {
+    findFirst: async ({ where }: { where: unknown }) => {
+      assert.deepEqual(where, expected);
+      return prior;
+    },
+    updateMany: async ({ where, data }: { where: unknown; data: typeof cold }) => {
+      assert.deepEqual(where, expected);
+      assert.deepEqual(data.lzyumiLastLookupAt, time);
+      assert.deepEqual(data.lzyumiRankedGames, solo.rankedGames);
+      writes++;
+      return { count: 1 };
+    },
+  } };
+  const intercept = t.mock.method(modules, "_load", function (this: typeof Module, id: string, ...args: unknown[]) {
+    if (id === "@/lib/prisma") return { prisma: database };
+    return id === "server-only" ? {} : load.call(this, id, ...args);
+  });
+  const { refreshAccountProfileStats } = createRequire(import.meta.url)("../lib/account-stats-refresh.ts") as
+    typeof import("../lib/account-stats-refresh");
+  intercept.mock.restore();
+  prior = null;
+  assert.equal((await refreshAccountProfileStats(account)).skipped, true);
+  prior = { ...cold, lzyumiRawProfile: snapshot.rawProfile, lzyumiRankedGames: solo.rankedGames };
+  assert.equal((await refreshAccountProfileStats(account)).ok, false);
+  assert.equal(writes, 0);
+  prior = cold;
+  assert.equal((await refreshAccountProfileStats(account)).ok, true);
+  assert.equal(writes, 1);
 });
 
 test("an isolated report never turns missing custom evidence into a new lookup or submission", async t => {
