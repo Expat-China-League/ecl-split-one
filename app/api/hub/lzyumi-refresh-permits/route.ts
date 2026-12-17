@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAccountFromRequest } from "@/lib/account-auth";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { recordLzyumiOwnerRefreshEvent } from "@/lib/lzyumi-refresh-observability";
 import {
   issueLzyumiRefreshPermit,
@@ -30,6 +31,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
   }
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   if (isLzyumiOwnerWorkerRefreshEnabled()) {
     return NextResponse.json({ ok: false, code: "OWNER_WORKER_REFRESH_REQUIRED" }, { status: 409 });
   }

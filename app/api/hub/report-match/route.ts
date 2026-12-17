@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAccountFromRequest } from "@/lib/account-auth";
+import { completedReportReceipt } from "@/lib/inhouse-report-receipt";
 import { prisma } from "@/lib/prisma";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -52,7 +54,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ message: "Bot secret not configured" }, { status: 500 });
   }
 
-  // Delegate to the existing report route (same process, no network hop needed on Vercel).
+  if (!allowsCompatibilityRead()) {
+    const receipt = await completedReportReceipt(
+      typeof sessionId === "string" ? sessionId.trim() : "", profile.kookId.trim(),
+    );
+    return receipt
+      ? NextResponse.json(receipt, { headers: { "Cache-Control": "private, no-store" } })
+      : unsupportedRead();
+  }
+
   const origin = new URL(request.url).origin;
   const reportRes = await fetch(`${origin}/api/kook/inhouse/report`, {
     method: "POST",

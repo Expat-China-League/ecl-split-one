@@ -1,7 +1,9 @@
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { NextResponse } from "next/server";
 import { createLzyumiSignature } from "@/lib/lzyumi";
 
 export async function GET() {
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const signature = createLzyumiSignature();
 
   return NextResponse.json({

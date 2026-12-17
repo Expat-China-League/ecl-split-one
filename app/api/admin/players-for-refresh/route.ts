@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
 import { prisma } from "@/lib/prisma";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
   const authorization = await authorizeAdminRequest(request);
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   const profiles = await prisma.accountProfile.findMany({
     where: {

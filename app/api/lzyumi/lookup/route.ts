@@ -1,3 +1,4 @@
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { NextResponse } from "next/server";
 import { getChinaServer, lookupLzyumiIdentity, lookupLzyumiProfile } from "@/lib/lzyumi";
 
@@ -26,6 +27,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const body = (await request.json()) as LookupBody;
   const riotName = clean(body.riotName);
   const riotTag = clean(body.riotTag);

@@ -1,5 +1,6 @@
 import { calculateLpChange } from "../lib/elo";
 import { INHOUSE_MATCH_FILTER } from "../lib/inhouse-filter";
+import { reportMetrics } from "../lib/inhouse-report-metrics";
 import { syncPlayerForProfile } from "../lib/player-profile-sync";
 import { prisma } from "../lib/prisma";
 import { riotIdKey, splitRiotId } from "../lib/riot-id";
@@ -28,10 +29,6 @@ function parseScoreInfo(value: string | undefined) {
 
 function isWin(player: DetailPlayer) {
   return ["1", "true", "win"].includes((player.win ?? "").trim().toLowerCase());
-}
-
-function safeNumber(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : 0;
 }
 
 async function main() {
@@ -184,10 +181,7 @@ async function main() {
             riotName: current.riotName,
             riotTag: current.riotTag,
             ...score,
-            gold: safeNumber(detailPlayer.goldEarned ?? detailPlayer.echartsMap?.goldEarned),
-            damage: safeNumber(
-              detailPlayer.totalDamageDealt ?? detailPlayer.echartsMap?.totalDamageDealt,
-            ),
+            ...reportMetrics(detailPlayer),
             isWin: playerWon,
             isMVP: detailPlayer.wasMvp === "1",
             isSVP: detailPlayer.wasSvp === "1",

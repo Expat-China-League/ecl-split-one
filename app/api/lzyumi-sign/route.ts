@@ -1,3 +1,4 @@
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { NextRequest, NextResponse } from "next/server";
 import { createLzyumiSignature, getChinaServer } from "@/lib/lzyumi";
 import { buildLzyumiEndpointUrl } from "@/lib/lzyumi-browser-contract";
@@ -31,6 +32,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
     }
 
+    if (!allowsCompatibilityRead()) return unsupportedRead();
     if (isLzyumiOwnerWorkerRefreshEnabled()) {
       return NextResponse.json({ ok: false, code: "OWNER_WORKER_REFRESH_REQUIRED" }, { status: 409 });
     }
@@ -84,6 +86,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const server = getChinaServer(areaId);
   const { lzyumiSign, signStr } = createLzyumiSignature();
 

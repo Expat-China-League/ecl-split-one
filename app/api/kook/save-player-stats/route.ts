@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { getLzyumiRankRows, formatLzyumiRank } from "@/lib/hub-profile";
 import {
   hasLzyumiRecentStatData,
@@ -34,6 +35,7 @@ export async function POST(request: NextRequest) {
   if (unauthorized(request)) {
     return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   let body: {
     profileId?: string;

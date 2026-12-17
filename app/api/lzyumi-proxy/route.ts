@@ -1,3 +1,4 @@
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { NextRequest, NextResponse } from "next/server";
 import {
   fetchLzyumiRankedGames,
@@ -21,6 +22,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const { searchParams } = req.nextUrl;
   const action = searchParams.get("action");
   const nickname = searchParams.get("nickname") ?? "";

@@ -44,13 +44,25 @@ export async function replaceLzyumiSnapshotIfCurrent({
   database,
   target,
   data,
+  attempt,
 }: {
   database: LzyumiSnapshotWriteDatabase;
+  attempt?: { id: string; startedAt: Date };
   target: LzyumiSnapshotWriteTarget;
   data: Prisma.AccountProfileUpdateManyMutationInput;
 }) {
   const result = await database.accountProfile.updateMany({
-    where: lzyumiSnapshotWriteWhere(target),
+    where: {
+      ...lzyumiSnapshotWriteWhere(target),
+      ...(attempt && {
+        accountStatus: "ACTIVE",
+        verificationStatus: "VERIFIED",
+        lzyumiRefreshQueue: { is: {
+          id: attempt.id, status: "VERIFYING", lastAttemptAt: attempt.startedAt,
+          nextAttemptAt: { gt: new Date() },
+        } },
+      }),
+    },
     data,
   });
 

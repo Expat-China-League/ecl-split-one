@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
+import { verifiedDeadline } from "@/lib/verified-refresh-budget";
 import { createUniqueKookVerification, getKookVerificationExpiresAt } from "@/lib/kook-verification";
 import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
 import { getChinaServer, fetchLzyumiRecentStat, fetchLzyumiRankedGames, lookupLzyumiIdentity } from "@/lib/lzyumi";
@@ -32,6 +34,7 @@ import {
 } from "@/lib/account-profile-dto";
 
 export const preferredRegion = "icn1";
+export const maxDuration = 120;
 
 const lzyumiSnapshotWriteTargetSelect = {
   id: true,
@@ -135,11 +138,11 @@ async function runInitialLzyumiRefresh(profile: {
   lzyumiRawProfile?: unknown;
   lzyumiRecentStat?: unknown;
   lzyumiRankedGames?: unknown;
-}) {
+}, deadline: number, signal: AbortSignal) {
   if (!needsInitialLzyumiRefresh(profile)) return;
 
   try {
-    await refreshAccountProfileStats(profile);
+    await refreshAccountProfileStats(profile, { deadline, signal });
   } catch (error) {
     console.warn("Initial Lzyumi refresh failed:", error);
   }
@@ -268,6 +271,27 @@ export async function GET(request: Request) {
     }
 
     const view = requestedView as AccountProfileView;
+    const ownerRead = process.env.ECL_FACTS_OWNER_READ ?? "legacy";
+    if (view === "profile" && ownerRead !== "legacy") {
+      const url = new URL(request.url);
+      const origin = request.headers.get("origin");
+      const site = request.headers.get("sec-fetch-site");
+      if ((origin !== null && origin !== url.origin) || (site !== null && site !== "same-origin")) {
+        return NextResponse.json({ message: "Forbidden" }, {
+          status: 403, headers: { "Cache-Control": "private, no-store" },
+        });
+      }
+      if (ownerRead !== "cached" || !["test", "development"].includes(process.env.NODE_ENV)
+        || url.searchParams.size !== 1) return unsupportedRead();
+      try {
+        const { readVerifiedOwnerProfile } = await import("@/lib/verified-owner-profile");
+        const profile = await readVerifiedOwnerProfile(account.id);
+        return NextResponse.json({ profile }, { headers: { "Cache-Control": "private, no-store" } });
+      } catch {
+        return unsupportedRead();
+      }
+    }
+
     const profile = await trace.phase("database.profile", async () => {
       const where = { userId: account.id };
 
@@ -309,6 +333,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const deadline = verifiedDeadline();
   const account = await getAccountFromRequest(request);
 
   if (!account) {
@@ -334,6 +359,7 @@ export async function POST(request: Request) {
     select: lzyumiSnapshotWriteTargetSelect,
   });
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const identity = await resolveLzyumiIdentity(normalizedBody);
   let lzyumi;
 
@@ -511,7 +537,7 @@ export async function POST(request: Request) {
   }
 
   if (profile) {
-    await runInitialLzyumiRefresh(profile);
+    await runInitialLzyumiRefresh(profile, deadline, request.signal);
   }
 
   const responseProfile = profile
@@ -551,6 +577,7 @@ export async function PATCH(request: Request) {
         ...body,
       }
     : body;
+  if (shouldResolveLzyumi && !allowsCompatibilityRead()) return unsupportedRead();
   const identity = shouldResolveLzyumi ? await resolveLzyumiIdentity(mergedForLookup) : null;
   let lzyumi: ReturnType<typeof lzyumiData> | null = null;
 
