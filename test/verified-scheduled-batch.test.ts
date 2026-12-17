@@ -7,7 +7,7 @@ function queued(id: string, status = "PENDING", due = Date.now()) {
   return {
     id, status, nextAttemptAt: new Date(due), updatedAt: new Date(),
     lastAttemptAt: null as Date | null, lastSuccessAt: null as Date | null,
-    attemptCount: 0, notifiedAt: null as Date | null,
+    attemptCount: 0, notifiedAt: null as Date | null, lastError: null as string | null,
     profile: {
       id, displayName: id, riotName: id, riotTag: "TEST", openId: "fixture-" + id, chinaServerId: 1,
       accountStatus: "ACTIVE", verificationStatus: "VERIFIED", lzyumiLastLookupAt: null as Date | null,
@@ -29,10 +29,13 @@ type Guard = {
 test("verified batch selection and failure accounting", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-01T00:00:00Z") });
   const source = process.env.ECL_FACTS_SCHEDULED_SOURCE;
+  const compatibility = process.env.ECL_FACTS_COMPATIBILITY;
   process.env.ECL_FACTS_SCHEDULED_SOURCE = "verified";
   t.after(() => {
     if (source === undefined) delete process.env.ECL_FACTS_SCHEDULED_SOURCE;
     else process.env.ECL_FACTS_SCHEDULED_SOURCE = source;
+    if (compatibility === undefined) delete process.env.ECL_FACTS_COMPATIBILITY;
+    else process.env.ECL_FACTS_COMPATIBILITY = compatibility;
   });
 
   let rows: Row[] = [];
@@ -95,6 +98,7 @@ test("verified batch selection and failure accounting", async t => {
     notifications = 0;
     onRead = () => {};
     process.env.ECL_FACTS_SCHEDULED_SOURCE = "verified";
+    delete process.env.ECL_FACTS_COMPATIBILITY;
   });
 
   await t.test("one timely continuation, then an older waiting player gets a turn at limit one", async () => {
@@ -181,6 +185,34 @@ test("verified batch selection and failure accounting", async t => {
       }
     });
   }
+
+  await t.test("isolated failures retain the retry record and leave notification available after rollback", async () => {
+    const row = queued("isolated");
+    row.attemptCount = 2;
+    rows = [row];
+    onRead = () => { throw new Error("synthetic outage"); };
+    process.env.ECL_FACTS_COMPATIBILITY = "isolated";
+    const results = await run(1);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].ok, false);
+    assert.equal(row.status, "FAILED");
+    assert.equal(row.attemptCount, 3);
+    assert.equal(row.lastError, "synthetic outage");
+    assert.equal(+row.nextAttemptAt, Date.now() + 6 * 3600_000);
+    assert.equal(row.notifiedAt, null);
+    assert.equal(notifications, 0);
+    delete process.env.ECL_FACTS_COMPATIBILITY;
+    assert.deepEqual(await run(1), []);
+    t.mock.timers.tick(6 * 3600_000);
+    await run(1);
+    assert.equal(row.attemptCount, 4);
+    assert.ok(row.notifiedAt);
+    assert.equal(notifications, 1);
+    t.mock.timers.tick(6 * 3600_000);
+    await run(1);
+    assert.equal(row.attemptCount, 5);
+    assert.equal(notifications, 1);
+  });
 
   await t.test("a real third failure notifies once without blocking its batch sibling", async () => {
     const first = queued("first");

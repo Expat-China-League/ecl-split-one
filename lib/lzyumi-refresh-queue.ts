@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { lzyumiSnapshotWriteWhere } from "@/lib/lzyumi-snapshot-write";
+import { allowsCompatibilityRead } from "@/lib/verified-facts-policy";
 import {
   canStartVerifiedRead, DeferredVerifiedRead, VERIFIED_READ_BUDGET_MS, verifiedDeadline,
 } from "@/lib/verified-refresh-budget";
@@ -304,7 +305,10 @@ export async function processLzyumiRefreshQueue(limit: number, deadline = verifi
       }
       const attemptCount = row.attemptCount + 1;
       const message = truncateError(error);
+      // Keep rehearsal failures visible in the queue without contacting
+      // external channels or consuming the notification on a later retry.
       const shouldNotify =
+        allowsCompatibilityRead() &&
         hasKookAdminNotifier() &&
         attemptCount >= MAX_ATTEMPTS_BEFORE_NOTIFY &&
         !row.notifiedAt;

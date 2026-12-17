@@ -23,10 +23,19 @@ test("isolated web reads stop before selecting players, issuing permits, claimin
   const transport = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected transport"); });
   const targetProfileId = "00000000-0000-4000-8000-000000000001";
   const profile = { id: targetProfileId, riotName: "Sample", riotTag: "TEST", chinaServerId: 1 };
-  const db = { accountProfile: {
-    async findMany() { calls.push("list"); return [profile]; },
-    async findUnique() { calls.push("profile"); return profile; },
-  } };
+  const db = {
+    accountProfile: {
+      async findMany() { calls.push("list"); return [profile]; },
+      async findUnique() { calls.push("profile"); return profile; },
+    },
+    lzyumiRefreshQueue: {
+      async updateMany({ where }: { where: { status: string } }) {
+        assert.deepEqual(where, { status: "FAILED" });
+        calls.push("retry");
+        return { count: 1 };
+      },
+    },
+  };
   const authorized = (req: Request) => req.headers.has("x-synthetic-user");
   const modules = Module as typeof Module & { _load: (id: string, ...args: unknown[]) => unknown };
   const load = modules._load;
@@ -74,7 +83,9 @@ test("isolated web reads stop before selecting players, issuing permits, claimin
   const scheduled = [
     endpoint("account/refresh-stats", "POST"), endpoint("admin/refresh-lzyumi", "POST"),
     endpoint("jobs/refresh-lzyumi-profiles"), endpoint("jobs/refresh-lzyumi-profiles", "POST"),
+    endpoint("admin/lzyumi-refresh-queue", "POST"),
   ];
+  const inspectQueue = endpoint("admin/lzyumi-refresh-queue");
   const protectedReads = [
     endpoint("hub/lzyumi-refresh-permits", "POST"), endpoint("hub/debug-filters"),
     endpoint("lzyumi-sign?type=profile-refresh"), endpoint("lzyumi-proxy"),
@@ -89,7 +100,9 @@ test("isolated web reads stop before selecting players, issuing permits, claimin
   const preview = endpoint("preview/game-finder/search", "POST");
   mock.mock.restore();
 
-  for (const send of [...scheduled, ...protectedReads, finder]) assert.equal((await send(false)).status, 401);
+  for (const send of [...scheduled, ...protectedReads, finder, inspectQueue]) assert.equal((await send(false)).status, 401);
+  assert.equal((await inspectQueue()).status, 200);
+  assert.deepEqual(calls.splice(0), ["queue"]);
   process.env.VERCEL_ENV = "development";
   assert.equal((await preview()).status, 404);
   process.env.VERCEL_ENV = "preview";
@@ -119,7 +132,8 @@ test("isolated web reads stop before selecting players, issuing permits, claimin
       delete process.env.ECL_FACTS_COMPATIBILITY;
     }
     for (const send of scheduled) assert.equal((await send()).status, 200);
-    assert.deepEqual(calls.splice(0), ["profile", "refresh", "list", "refresh", "enqueue", "claim", "queue", "enqueue", "claim", "queue"]);
+    assert.deepEqual(calls.splice(0), ["profile", "refresh", "list", "refresh",
+      "enqueue", "claim", "queue", "enqueue", "claim", "queue", "retry", "queue"]);
   }
   assert.equal(transport.mock.callCount(), 0);
 });

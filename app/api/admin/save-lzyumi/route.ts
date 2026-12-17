@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { getLzyumiRankRows, formatLzyumiRank } from "@/lib/hub-profile";
 import {
   LzyumiSnapshotValidationError,
@@ -26,6 +27,7 @@ function getCurrentRank(raw: unknown): string | null {
 export async function POST(req: Request) {
   const authorization = await authorizeAdminRequest(req, { mutation: true });
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   let body: {
     profileId?: string;
