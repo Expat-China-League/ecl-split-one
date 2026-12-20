@@ -38,7 +38,11 @@ rejection in the operator's browser does not invalidate discovery. The worker
 tries the bounded identity cascade, accepts a response only after exact
 full-ID/server/`openId` verification, and loads history filters `1` through `8`.
 It deduplicates opaque game IDs, considers at most twelve dated detail candidates,
-and fetches those details sequentially. A result is shown only when structured detail reports
+and fetches those details sequentially. The finder uses China calendar days
+(UTC+8) and the selected window of zero, one or three days on either side.
+An explicit year takes precedence. A month and day without a year must fall
+inside that window, including across New Year. Invalid dates and clocks are
+skipped before requesting details. A result is shown only when structured detail reports
 `gameType === CUSTOM_GAME` and the searched participant matches both full Riot
 ID and the verified `openId`. Optional champion/opponent clues affect ranking;
 they never weaken identity or custom-game validation. The UI does not expose

@@ -96,6 +96,44 @@ test("game finder prioritizes labelled rows inside the bounded China-date window
   assert.deepEqual(selected.map((game) => game.gameId), ["custom", "ranked"]);
 });
 
+test("game finder keeps the original cards on both sides of the year boundary in China time", () => {
+  const before = Object.freeze({ gameId: "before", titleTime: "12-31 23:59:59" });
+  const after = Object.freeze({ gameId: "after", titleTime: "01-01 00:00" });
+  const games = [
+    before, after,
+    { gameId: "older", titleTime: "2025-12-31 23:59:59" },
+    { gameId: "later", titleTime: "2028-01-01 00:00" },
+    { gameId: "wrong-year", titleTime: "01-01 00:00", title: "2026-01-01 00:00" },
+    { gameId: "invalid-day", titleTime: "12-32 00:00" },
+    { gameId: "invalid-clock", titleTime: "12-31 24:00" },
+    { gameId: "invalid-month", titleTime: "00-31 12:00" },
+  ];
+  for (const date of ["2026-12-31", "2027-01-01"]) {
+    const selected = selectGameFinderCandidates(games, date, 1);
+    assert.deepEqual(selected, [after, before]);
+    assert.equal(selected[0], after);
+    assert.equal(selected[1], before);
+    assert.deepEqual(selectGameFinderCandidates(games, date, 0), [date === "2026-12-31" ? before : after]);
+  }
+});
+
+test("game finder checks explicit years, leap days and clock fields before spending its detail budget", () => {
+  const leap = { gameId: "leap", title: "2024-02-29 12:30" };
+  const partial = { gameId: "partial", titleTime: "2-29 9:05:01" };
+  const invalid = ["2023-02-29 12:30", "02-30 12:30", "02-29 23:60", "02-29 23:59:60", "02-29 23:59:001"];
+  const games = [partial, leap, ...invalid.map((titleTime, i) => ({ titleTime, gameId: "bad-" + i }))];
+  assert.deepEqual(selectGameFinderCandidates(games, "2024-03-01", 1), [leap, partial]);
+  assert.deepEqual(selectGameFinderCandidates(games, "2023-03-01", 1), []);
+  assert.deepEqual(selectGameFinderCandidates(games, "2023-02-29", 1), []);
+
+  const candidates = Array.from({ length: 14 }, (_, i) => ({
+    gameId: "match-" + i, titleTime: "01-03 23:" + String(i).padStart(2, "0"),
+  }));
+  candidates.push({ gameId: "outside", titleTime: "01-04 00:00" });
+  const selected = selectGameFinderCandidates(candidates, "2026-12-31", 3, 99);
+  assert.deepEqual(selected, candidates.slice(2, 14).reverse());
+});
+
 test("classifies an exact labelled custom roster as high confidence", () => {
   const detail = completeDetail(5);
   detail.data.mapId = 11;

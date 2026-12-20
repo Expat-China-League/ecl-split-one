@@ -117,15 +117,18 @@ export function parseFinderGameTime(game: FinderHistoryGame, targetDate: string)
   const target = targetDateParts(targetDate);
   if (!target) return null;
   const raw = `${game.titleTime ?? ""} ${game.title ?? ""}`;
-  const full = raw.match(/(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  const partial = full ? null : raw.match(/(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (!full && !partial) return null;
-  const year = full ? Number(full[1]) : target.year;
-  const month = Number(full ? full[2] : partial![1]);
-  const day = Number(full ? full[3] : partial![2]);
-  const hour = Number(full ? full[4] : partial![3]);
-  const minute = Number(full ? full[5] : partial![4]);
-  const second = Number(full ? full[6] ?? 0 : partial![5] ?? 0);
+  const times = Array.from(raw.matchAll(/(?:^|[^\d-])(?:(\d{4})-)?(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])/g));
+  const match = times.find(time => time[1]) ?? times[0];
+  if (!match) return null;
+  const month = Number(match[2]);
+  // The broker's three-day window can cross a year only between December and January.
+  let year = match[1] ? Number(match[1]) : target.year;
+  if (!match[1] && target.month === 12 && month === 1) year++;
+  if (!match[1] && target.month === 1 && month === 12) year--;
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] ?? 0);
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
   const playedAt = new Date(Date.UTC(year, month - 1, day, hour - 8, minute, second));
   if (!Number.isFinite(playedAt.getTime())) return null;

@@ -40,6 +40,28 @@ test("history timestamps use China time and candidate selection is bounded and d
   assert.deepEqual(selected.map(entry => entry.game.gameId), ["custom", "ranked"]);
 });
 
+test("the finder scores adjacent China dates across New Year without shifting explicit years", () => {
+  for (const [targetDate, titleTime, chinaDate, utc] of [
+    ["2026-12-31", "01-01 00:01", "2027-01-01", "2026-12-31T16:01:00.000Z"],
+    ["2027-01-01", "12-31 23:59:59", "2026-12-31", "2026-12-31T15:59:59.000Z"],
+    ["2024-03-01", "02-29 08:15", "2024-02-29", "2024-02-29T00:15:00.000Z"],
+  ]) {
+    const game = { gameId: "adjacent", titleTime };
+    const selected = selectFinderHistoryCandidates([game], targetDate, 1);
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].game, game);
+    assert.equal(selected[0].time.chinaDate, chinaDate);
+    assert.equal(selected[0].time.dayDistance, 1);
+    assert.equal(selected[0].time.playedAt.toISOString(), utc);
+    assert.deepEqual(selectFinderHistoryCandidates([game], targetDate, 0), []);
+  }
+  const explicit = { gameId: "old", titleTime: "01-01 00:01", title: "2026-01-01 00:01" };
+  assert.deepEqual(selectFinderHistoryCandidates([explicit], "2026-12-31", 1), []);
+  for (const titleTime of ["02-29 12:00", "2023-02-29 12:00", "12-31 24:00", "01-01 00:00:001"]) {
+    assert.equal(parseFinderGameTime({ gameId: "invalid", titleTime }, "2023-03-01"), null);
+  }
+});
+
 test("detail confirmation requires a custom game and the verified openId player", () => {
   const players = [
     { nickNameStr: "Peter#43636", openIdNow: "private-open-id", detailChampionId: 126, teamId: 100, position: "TOP", scoreInfo: "5/2/7" },
