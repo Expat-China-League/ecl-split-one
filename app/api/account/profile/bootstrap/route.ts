@@ -1,12 +1,14 @@
-import { NextResponse } from "next/server";
+import { privateProfileJson, rejectForeignProfileRequest } from "@/lib/private-profile-response";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { prisma } from "@/lib/prisma";
 
 export async function GET(request: Request) {
+  const rejected = rejectForeignProfileRequest(request);
+  if (rejected) return rejected;
   const account = await getAccountFromRequest(request);
 
   if (!account) {
-    return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
+    return privateProfileJson({ message: "Not authenticated" }, 401);
   }
 
   const profile = await prisma.accountProfile.findUnique({
@@ -18,5 +20,5 @@ export async function GET(request: Request) {
     },
   });
 
-  return NextResponse.json({ profile });
+  return privateProfileJson({ profile });
 }

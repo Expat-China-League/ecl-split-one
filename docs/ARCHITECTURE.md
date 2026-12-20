@@ -95,6 +95,10 @@ Leaderboard reads aggregate stat rows inside PostgreSQL and return one narrow ro
 
 ### Authenticated profile refresh
 
+The Hub uses the minimal bootstrap profile ID to decide whether a public player page belongs to the viewer. Only the owner can load the additional private profile fields. Switching accounts or profiles drops the previous private state. Public projections always omit pending verification codes, even when the source includes them.
+
+Account profile and bootstrap reads, owner and viewer job status, and admin refresh lists and queue reads return private, non-storable responses. A foreign Origin or a conflicting Fetch Metadata site is rejected before the read. Callers without these headers still need the appropriate authenticated session.
+
 1. The route-specific account profile request returns the last stored coherent snapshot, which renders before any stale-data refresh completes.
 2. On the authenticated user's own profile path, the last stored snapshot renders first. When `LZYUMI_MANUAL_REFRESH_PERMITS_ENABLED=true`, a stale or missing snapshot waits for the explicit owner action instead of starting the legacy signed-browser refresh during page entry. Setting the flag to `false` restores that implicit owner refresh as the immediate rollback. Opening another player's public profile never enters either owner refresh flow; it renders only the last verified snapshot and timestamp.
 3. The browser calls Lzyumi from the player's residential IP.

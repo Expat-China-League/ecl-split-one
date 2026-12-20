@@ -2,11 +2,21 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import Module, { createRequire } from "node:module";
 import test from "node:test";
+import type { AccountProfile } from "../components/account/PlayerProfileView";
 
 import {
+  profileViewScope,
+  readOwnerProfile,
   runStoredProfileRefreshFlow,
   selectImplicitProfileRefreshCandidate,
 } from "../components/account/player-profile-refresh";
+
+const signedIn = {
+  status: "authenticated" as const,
+  session: { user: { id: "viewer-a" } },
+  accessToken: "test-session-a",
+  profile: { id: "profile-a", accountStatus: "ACTIVE", verificationStatus: "VERIFIED" },
+};
 
 type TestProfile = {
   id: string;
@@ -81,6 +91,100 @@ test("the owner refresh card uses concise player-facing copy", async () => {
   assert.match(source, /: "Up to date"/);
   assert.doesNotMatch(source, /League snapshot/);
   assert.doesNotMatch(source, /This sends a fixed ECL\.GG request/);
+});
+
+test("the first render isolates profile, match and refresh state across users, routes and session loss", (t) => {
+  const load = createRequire(import.meta.url);
+  const css = load.resolve("../components/account/ProfileMatchHistoryList.module.css");
+  const view = load.resolve("../components/account/PlayerProfileView.tsx");
+  const oldCss = load.cache[css];
+  const oldView = load.cache[view];
+  load.cache[css] = new Module(css);
+  delete load.cache[view];
+  t.after(() => {
+    if (oldCss) load.cache[css] = oldCss;
+    else delete load.cache[css];
+    if (oldView) load.cache[view] = oldView;
+    else delete load.cache[view];
+  });
+  let hub: Parameters<typeof profileViewScope>[0] = signedIn;
+  const modules = Module as typeof Module & { _load: (id: string, ...args: unknown[]) => unknown };
+  const original = modules._load;
+  t.mock.method(modules, "_load", function (this: typeof Module, id: string, ...args: unknown[]) {
+    if (id === "@/app/(hub)/hub/_components/HubBootstrapProvider") return { useHubBootstrap: () => hub };
+    return original.call(this, id, ...args);
+  });
+  const { default: render } = load(view) as typeof import("../components/account/PlayerProfileView");
+  // Inspect the actual React key before any effects have run.
+  const page = (id = "profile-a") => render({ initialProfile: { id } as AccountProfile });
+  const owner = page();
+  assert.ok(owner.key);
+  assert.ok(!owner.key.includes(signedIn.accessToken));
+  assert.equal(owner.props.ownerId, "profile-a");
+  assert.notEqual(render().key, owner.key);
+  assert.equal(render().props.ownerId, "profile-a");
+  assert.notEqual(page("profile-b").key, owner.key);
+  assert.equal(page("profile-b").props.ownerId, null);
+  assert.equal(page("profile-b").props.accessToken, signedIn.accessToken);
+  hub = { ...signedIn, accessToken: "rotated" };
+  assert.equal(page().key, owner.key);
+  hub = { ...signedIn, session: { user: { id: "viewer-b" } } };
+  assert.notEqual(page().key, owner.key);
+  hub = { ...signedIn, profile: { ...signedIn.profile, id: "profile-b" } };
+  assert.notEqual(page().key, owner.key);
+  assert.equal(page().props.ownerId, null);
+  hub = { ...signedIn, profile: { ...signedIn.profile, accountStatus: "SUSPENDED" } };
+  assert.notEqual(page().key, owner.key);
+  assert.equal(page().props.ownerId, null);
+  hub = { ...signedIn, profile: { ...signedIn.profile, verificationStatus: "PENDING" } };
+  assert.notEqual(page().key, owner.key);
+  assert.equal(page().props.ownerId, null);
+  assert.equal(render().props.ownerId, "profile-a");
+  for (const changed of [
+    { ...signedIn, accessToken: null },
+    { ...signedIn, status: "loading" as const, profile: null },
+    { status: "signed-out" as const, session: null, profile: null, accessToken: null },
+  ]) {
+    hub = changed;
+    assert.notEqual(page().key, owner.key);
+    assert.equal(page().props.ownerId, null);
+    assert.equal(page().props.accessToken, null);
+  }
+});
+
+test("a viewer skips the private read and an owner only accepts the bound profile", async t => {
+  const stored = { id: signedIn.profile.id };
+  const viewer = profileViewScope(signedIn, "profile-b");
+  const read = t.mock.fn(async () => stored);
+  assert.equal(await readOwnerProfile(viewer.ownerId, read), null);
+  assert.equal(read.mock.callCount(), 0);
+  for (const publicId of [undefined, stored.id]) {
+    const owner = profileViewScope(signedIn, publicId);
+    assert.equal(await readOwnerProfile(owner.ownerId, read), stored);
+    await assert.rejects(readOwnerProfile(owner.ownerId, async () => ({ id: "different" })));
+  }
+  assert.equal(read.mock.callCount(), 2);
+});
+
+test("an owner read resolving after navigation cannot publish or start a refresh", async () => {
+  const state = createFlowState();
+  const owner = profileViewScope(signedIn);
+  let current = owner;
+  const pending = deferred<TestProfile>();
+  const flow = runStoredProfileRefreshFlow<TestProfile>({
+    async loadStoredProfile() {
+      const loaded = await readOwnerProfile(owner.ownerId, () => pending.promise);
+      return { visibleProfile: loaded, refreshCandidate: loaded };
+    },
+    shouldRefresh: () => true,
+    refreshProfile: async () => assert.fail("Obsolete refresh"),
+    isCurrent: () => current.key === owner.key,
+    ...callbacks(state),
+  });
+  current = profileViewScope(signedIn, "profile-b");
+  pending.resolve({ id: "profile-a", rank: "Gold I", lzyumiLastLookupAt: "", recent: null });
+  await flow;
+  assert.deepEqual(state, createFlowState());
 });
 
 test("the owner route passes independent server-side worker and permit flags", async (t) => {

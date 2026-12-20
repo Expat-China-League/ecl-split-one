@@ -68,6 +68,12 @@ test("profile DTO keeps only rendered snapshot fields and excludes provider iden
 
   const dto = toPlayerProfileDto(source);
   const serialized = JSON.stringify(dto);
+  assert.equal(dto.kookVerifications?.[0].code, "ECL-SYNTHETIC");
+  for (const privacy of [false, true]) {
+    const publicDto = toPublicPlayerProfileDto(source, privacy);
+    assert.ok(!("kookVerifications" in publicDto));
+    assert.doesNotMatch(JSON.stringify(publicDto), /ECL-SYNTHETIC/);
+  }
 
   assert.equal(dto.currentRank, "Gold I");
   assert.equal(dto.lzyumiLastLookupAt, fetchedAt);

@@ -1,10 +1,12 @@
-import { NextResponse } from "next/server";
+import { privateProfileJson, rejectForeignProfileRequest } from "@/lib/private-profile-response";
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
 import { prisma } from "@/lib/prisma";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
+  const rejected = rejectForeignProfileRequest(request);
+  if (rejected) return rejected;
   const authorization = await authorizeAdminRequest(request);
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
 
@@ -27,5 +29,5 @@ export async function GET(request: Request) {
     },
   });
 
-  return NextResponse.json({ profiles });
+  return privateProfileJson({ profiles });
 }

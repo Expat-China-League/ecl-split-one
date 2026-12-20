@@ -1,3 +1,5 @@
+import type { HubBootstrapState } from "@/lib/hub-bootstrap";
+
 export type StoredProfileRefreshLoad<TProfile> = {
   visibleProfile: TProfile | null;
   refreshCandidate: TProfile | null;
@@ -6,6 +8,40 @@ export type StoredProfileRefreshLoad<TProfile> = {
 type ProfileIdentity = {
   id: string;
 };
+
+export function profileViewScope(
+  hub: Pick<HubBootstrapState, "status" | "profile"> & {
+    session: { user: { id: string } } | null;
+    accessToken: string | null;
+  },
+  publicProfileId?: string,
+) {
+  const { status, session, profile, accessToken } = hub;
+  const signedIn = status === "authenticated" && session?.user.id && profile?.id && accessToken
+    ? profile
+    : null;
+  // The account page also handles verification. A public page is only for active players.
+  const ownsPage = publicProfileId === undefined || (publicProfileId === signedIn?.id
+    && signedIn.accountStatus === "ACTIVE" && signedIn.verificationStatus === "VERIFIED");
+  return {
+    // Reset the entire subtree before paint, including match details and pending jobs.
+    // A routine token rotation for the same account preserves the selected tab.
+    key: JSON.stringify([status, session?.user.id, Boolean(accessToken), profile?.id,
+      profile?.accountStatus, profile?.verificationStatus, publicProfileId]),
+    accessToken: signedIn ? accessToken : null,
+    ownerId: signedIn && ownsPage ? signedIn.id : null,
+  };
+}
+
+export async function readOwnerProfile<TProfile extends ProfileIdentity>(
+  ownerId: string | null,
+  read: () => Promise<TProfile | null>,
+) {
+  if (!ownerId) return null;
+  const profile = await read();
+  if (profile && profile.id !== ownerId) throw new Error("The signed-in profile changed.");
+  return profile;
+}
 
 /**
  * Public profile navigation must never turn another signed-in viewer into an

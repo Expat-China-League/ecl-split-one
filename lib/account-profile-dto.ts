@@ -459,7 +459,8 @@ export function toPublicPlayerProfileDto(
   profile: PlayerProfileSource,
   privacyEnabled = isRiotIdPrivacyEnabled(),
 ): PlayerProfileDto {
-  const dto = toPlayerProfileDto(profile);
+  // A wider owner selection may include pending verification codes.
+  const dto = toPlayerProfileDto({ ...profile, kookVerifications: undefined });
 
   if (!privacyEnabled || dto.privacySettings.showRiotId) return dto;
 
