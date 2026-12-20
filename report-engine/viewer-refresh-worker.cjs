@@ -191,6 +191,7 @@ function projectViewerRefreshSnapshot(job, providerResult) {
   }
 
   return {
+    ...(provider.observedAt !== undefined ? { observedAt: provider.observedAt } : {}),
     profileResponse: projectProfile(provider.profile, {
       resolvedRiotId,
       areaId,

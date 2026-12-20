@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createHmac } from "node:crypto";
+import { allowsCompatibilityRead } from "./verified-facts-policy.ts";
 import { resolveBooleanFeatureFlag } from "./feature-flags.ts";
 import type { FinderDetail, FinderHistoryGame } from "./lzyumi-custom-game-finder.ts";
 import { riotIdKey, splitRiotId } from "./riot-id.ts";
@@ -35,6 +36,9 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function brokerConfiguration() {
+  if (!allowsCompatibilityRead()) {
+    throw new GameFinderBrokerError("Custom game discovery is unavailable.", 503, "unsupported_operation");
+  }
   // The deployed Game Finder service and the web app share these configuration names.
   if (!resolveBooleanFeatureFlag("china-stats.broker", { runtime: "web" })) {
     throw new GameFinderBrokerError("Player search is temporarily unavailable.", 503, "broker_disabled");

@@ -130,6 +130,16 @@ function windowFacts(row: WindowRow | undefined): LzyumiViewerRefreshWindowFacts
   };
 }
 
+export function eligibleViewerRequester(profile: {
+  accountStatus: string;
+  verificationStatus: string;
+  kookId: string | null;
+} | undefined) {
+  return profile?.accountStatus === "ACTIVE"
+    && profile.verificationStatus === "VERIFIED"
+    && Boolean(profile.kookId?.trim());
+}
+
 const requesterSelect = {
   id: true,
   accountStatus: true,
@@ -390,11 +400,7 @@ export async function readLzyumiViewerRefreshJobStatus({
   ]);
 
   if (!requester) return { status: "rejected", code: "REQUESTER_UNAVAILABLE" };
-  if (
-    requester.accountStatus !== "ACTIVE" ||
-    requester.verificationStatus !== "VERIFIED" ||
-    !requester.kookId?.trim()
-  ) {
+  if (!eligibleViewerRequester(requester)) {
     return { status: "rejected", code: "REQUESTER_INELIGIBLE" };
   }
   if (requester.id === targetProfileId) {

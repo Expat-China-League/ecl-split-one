@@ -231,6 +231,29 @@ test("lock scopes have a deterministic order for requester/target concurrency", 
   );
 });
 
+test("isolation prevents new browser permits without consuming quota or stranding earlier outcomes", async t => {
+  const previous = process.env.ECL_FACTS_COMPATIBILITY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ECL_FACTS_COMPATIBILITY;
+    else process.env.ECL_FACTS_COMPATIBILITY = previous;
+  });
+  const database = new TransactionFaithfulFakeDatabase();
+  const input = { requesterUserId: "synthetic-owner-user", targetProfileId: targetId, policy, now, database: database as never };
+  process.env.ECL_FACTS_COMPATIBILITY = "isolated";
+  await assert.rejects(issueLzyumiRefreshPermit(input), LzyumiRefreshPermitConfigurationError);
+  assert.equal(database.permits.length, 0);
+
+  delete process.env.ECL_FACTS_COMPATIBILITY;
+  const issued = await issueLzyumiRefreshPermit(input);
+  assert.ok(issued.status === "issued");
+  process.env.ECL_FACTS_COMPATIBILITY = "isolated";
+  const outcome = await recordLzyumiRefreshPermitFailure({
+    ...input, permitToken: issued.permitToken, now: new Date(now.getTime() + 1_000), code: "THROTTLED",
+  });
+  assert.deepEqual(outcome, { status: "recorded", changed: true });
+  assert.equal(database.permits[0].status, "REJECTED");
+});
+
 test("simultaneous issuance for one target creates one permit and one cooldown rejection", async () => {
   const database = new TransactionFaithfulFakeDatabase();
   const input = {

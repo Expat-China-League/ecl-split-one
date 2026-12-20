@@ -4,8 +4,11 @@ import { NextResponse } from "next/server";
 import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
 import { prisma } from "@/lib/prisma";
+import { canStartVerifiedRead, verifiedDeadline } from "@/lib/verified-refresh-budget";
+import { allowsProfileRefresh, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 export const preferredRegion = ["sin1", "hkg1", "nrt1", "icn1"];
 
 type RefreshRequestBody = {
@@ -26,6 +29,7 @@ function parseLimit(value: unknown) {
 export async function POST(request: Request) {
   const authorization = await authorizeAdminRequest(request, { mutation: true });
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
+  if (!allowsProfileRefresh()) return unsupportedRead();
 
   let body: RefreshRequestBody = {};
 
@@ -35,6 +39,8 @@ export async function POST(request: Request) {
     body = {};
   }
 
+  const deadline = verifiedDeadline();
+  const verified = process.env.ECL_FACTS_SCHEDULED_SOURCE === "verified";
   const profileId = typeof body.profileId === "string" ? body.profileId : null;
   const limit = parseLimit(body.limit);
 
@@ -63,7 +69,8 @@ export async function POST(request: Request) {
   const results = [];
 
   for (const profile of profiles) {
-    const result = await refreshAccountProfileStats(profile);
+    if (verified && !canStartVerifiedRead(deadline, request.signal)) break;
+    const result = await refreshAccountProfileStats(profile, { deadline, signal: request.signal });
     results.push({
       displayName: profile.displayName,
       riotName: profile.riotName,
@@ -78,11 +85,14 @@ export async function POST(request: Request) {
   revalidatePath("/hub/leaderboard");
 
   const failed = results.filter((result) => !result.ok).length;
+  const skipped = results.filter(result => result.ok && result.skipped).length;
 
   return NextResponse.json({
-    success: failed === 0,
+    success: failed === 0 && results.length === profiles.length,
     selected: profiles.length,
-    refreshed: results.length - failed,
+    unstarted: profiles.length - results.length,
+    refreshed: results.length - failed - skipped,
+    skipped,
     failed,
     results,
   });

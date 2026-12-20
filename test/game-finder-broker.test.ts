@@ -66,6 +66,18 @@ test("Game Finder keeps the deployed broker contract, identity check and retry r
   assert.equal(throttled.headers.get("Retry-After"), "20");
   assert.deepEqual(await throttled.json(), { message: "Too many lookups right now. Try again in a moment." });
 
+  const original = process.env.ECL_FACTS_COMPATIBILITY;
+  try {
+    process.env.ECL_FACTS_COMPATIBILITY = "isolated";
+    const held = await search();
+    assert.equal(held.status, 503);
+    assert.match(held.headers.get("cache-control") ?? "", /private, no-store/);
+    assert.deepEqual(await held.json(), { message: "Custom game discovery is unavailable." });
+    assert.equal(transport.mock.callCount(), 3);
+  } finally {
+    if (original === undefined) delete process.env.ECL_FACTS_COMPATIBILITY;
+    else process.env.ECL_FACTS_COMPATIBILITY = original;
+  }
   process.env.CHINA_STATS_BROKER_ENABLED = "false";
   assert.equal((await search()).status, 503);
   assert.equal(transport.mock.callCount(), 3);

@@ -1,6 +1,7 @@
 import { privateProfileJson, rejectForeignProfileRequest } from "@/lib/private-profile-response";
 import { adminAuthorizationFailure, authorizeAdminRequest } from "@/lib/admin-session";
 import { prisma } from "@/lib/prisma";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +10,7 @@ export async function GET(request: Request) {
   if (rejected) return rejected;
   const authorization = await authorizeAdminRequest(request);
   if (!authorization.ok) return adminAuthorizationFailure(authorization);
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   const profiles = await prisma.accountProfile.findMany({
     where: {

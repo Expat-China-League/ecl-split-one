@@ -1,3 +1,4 @@
+import "./require-compatibility.cjs";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 

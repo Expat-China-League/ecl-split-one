@@ -1,4 +1,5 @@
 ﻿import { NextRequest, NextResponse } from "next/server";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { prisma } from "@/lib/prisma";
 
@@ -10,6 +11,7 @@ export async function GET(request: NextRequest) {
   const account = await getAccountFromRequest(request);
   if (!account) return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
 
+  if (!allowsCompatibilityRead()) return unsupportedRead();
   const profile = await prisma.accountProfile.findUnique({
     where: { userId: account.id },
     select: { riotName: true, riotTag: true, chinaServerId: true },

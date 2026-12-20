@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { riotIdKey, splitRiotId } from "@/lib/riot-id";
+import { allowsCompatibilityRead } from "@/lib/verified-facts-policy";
 import {
   buildLzyumiEndpointUrl,
   LzyumiBrowserContractError,
@@ -261,6 +262,7 @@ async function lzyumiFetch<T>(url: string): Promise<T> {
 }
 
 async function lzyumiFetchWithTimeout<T>(url: string, timeoutMs = 15000): Promise<T> {
+  if (!allowsCompatibilityRead()) throw new Error("This player data operation is unavailable.");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 

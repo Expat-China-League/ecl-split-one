@@ -2,13 +2,19 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getAccountFromRequest } from "@/lib/account-auth";
 import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
+import { verifiedDeadline } from "@/lib/verified-refresh-budget";
+import { allowsProfileRefresh, unsupportedRead } from "@/lib/verified-facts-policy";
+
+export const maxDuration = 120;
 
 export async function POST(request: Request) {
+  const deadline = verifiedDeadline();
   const account = await getAccountFromRequest(request);
 
   if (!account) {
     return NextResponse.json({ message: "Not authenticated" }, { status: 401 });
   }
+  if (!allowsProfileRefresh()) return unsupportedRead();
 
   const profile = await prisma.accountProfile.findUnique({
     where: { userId: account.id },
@@ -30,7 +36,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = await refreshAccountProfileStats(profile);
+    const result = await refreshAccountProfileStats(profile, { deadline, signal: request.signal });
     if (!result.ok) {
       return NextResponse.json(
         { message: result.message },

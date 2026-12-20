@@ -28,6 +28,7 @@ const {
 const { observeRankedPerformance } = require("./deepward-performance.cjs");
 const { createLzyumiCapacity } = require("./lzyumi-capacity.cjs");
 const { processViewerRefreshJob } = require("./viewer-refresh-worker.cjs");
+const { verifiedWorkerClient, workerRole } = require("./verified-facts.cjs");
 const {
   mapWithConcurrency,
   retryProviderCode,
@@ -2643,6 +2644,7 @@ async function findMatchingGame(job) {
 
 async function siteGet(pathname) {
   const response = await axios.get(`${SITE_URL}${pathname}`, {
+    ...(workerRole().verified ? { maxRedirects: 0 } : {}),
     headers: { "x-ecl-report-engine-secret": REPORT_ENGINE_SECRET },
     timeout: 15000,
   });
@@ -2651,6 +2653,7 @@ async function siteGet(pathname) {
 
 async function sitePost(pathname, body, timeout = 15000) {
   const response = await axios.post(`${SITE_URL}${pathname}`, body, {
+    ...(workerRole().verified ? { maxRedirects: 0 } : {}),
     headers: {
       "Content-Type": "application/json",
       "x-ecl-report-engine-secret": REPORT_ENGINE_SECRET,
@@ -2776,14 +2779,14 @@ async function processNextJob() {
   return true;
 }
 
-async function processNextViewerRefreshJob() {
+async function processNextViewerRefreshJob(readVerified) {
   if (!lzyumiViewerRefreshEnabled() && !resolveBooleanFeatureFlag("lzyumi.owner-worker-refresh")) return false;
   const { job } = await siteGet("/api/jobs/lzyumi-viewer-refresh");
   if (!job) return false;
 
   const result = await processViewerRefreshJob({
     job,
-    lookupProvider: lookupViewerRefreshSnapshot,
+    lookupProvider: readVerified ? () => readVerified(job) : lookupViewerRefreshSnapshot,
     onFailure: recordViewerRefreshFailure,
     finalize: async (input) => {
       const response = await sitePost(
@@ -2809,6 +2812,20 @@ async function main() {
     throw new Error("Missing ECL_REPORT_ENGINE_SECRET, ECL_JOB_SECRET, or ECL_KOOK_BOT_SECRET.");
   }
 
+  const role = workerRole();
+  if (role.verified) {
+    // Dedicated refresh process. Never claim a report or initialize another session.
+    const readVerified = verifiedWorkerClient();
+    for (;;) {
+      try {
+        await processNextViewerRefreshJob(readVerified);
+      } catch {
+        console.error("Verified refresh polling failed.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+  }
+
   if (MATCH_SOURCE === "wegame" && !WEGAME_COOKIE) {
     throw new Error("Missing REPORT_ENGINE_WEGAME_COOKIE while REPORT_ENGINE_MATCH_SOURCE=wegame.");
   }
@@ -2832,7 +2849,7 @@ async function main() {
     try {
       startProviderBrokerIfEnabled();
       const processedInhouseReport = await processNextJob();
-      if (!processedInhouseReport) {
+      if (role.refresh && !processedInhouseReport) {
         await processNextViewerRefreshJob();
       }
     } catch (error) {
@@ -2856,6 +2873,9 @@ async function debugRankedVisibility() {
 }
 
 async function dispatch() {
+  if (workerRole().verified && process.argv.length > 2) {
+    throw new Error("Dedicated refresh workers cannot run discovery, broker or login commands.");
+  }
   if (RANKED_VISIBILITY_CHECK) {
     return debugRankedVisibility().finally(() => resetBrowserSession("visibility-check-complete"));
   }

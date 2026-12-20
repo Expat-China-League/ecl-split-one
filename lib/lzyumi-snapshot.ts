@@ -136,6 +136,51 @@ function snapshotBattleInfo(rawProfile: unknown) {
   return asRecord(root?.battleInfo) ?? asRecord(data?.battleInfo);
 }
 
+// Check the incoming worker projection before storage drops game IDs and empty rows.
+export function verifiedRankScope(profile: unknown, flexResponse: unknown) {
+  const rows = snapshotBattleInfo(profile)?.mapOneInfoList;
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 2) return "invalid";
+  const types = new Set<string>();
+  for (const value of rows) {
+    const row = asRecord(value);
+    if (!row || (row.type !== "Solo/Duo" && row.type !== "Flex") || types.has(row.type)
+      || typeof row.tier !== "string" || !row.tier.trim() || row.tier.trim() === "-"
+      || ![row.winPoint, row.wins, row.losses].every(n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) {
+      return "invalid";
+    }
+    types.add(row.type);
+  }
+  if (!types.has("Solo/Duo")) return "invalid";
+  if (types.has("Flex")) return "both";
+  const games = asRecord(flexResponse)?.data;
+  return Array.isArray(games) && games.length === 0 ? "solo" : "invalid";
+}
+
+// The snapshot has one observation time for both queues. A missing rank must
+// neither erase prior Flex evidence nor give that evidence a new timestamp.
+export function canReplaceWithSoloOnly(previous: {
+  lzyumiRawProfile: unknown;
+  lzyumiRankedGames: unknown;
+  lzyumiLastLookupAt: Date | null;
+}) {
+  const { lzyumiRawProfile: raw, lzyumiRankedGames: games } = previous;
+  if (raw === null && games === null) return previous.lzyumiLastLookupAt === null;
+  const flex = asRecord(games)?.flexGames;
+  const rows = snapshotBattleInfo(raw)?.mapOneInfoList ?? asRecord(asRecord(raw)?.data)?.mapOneInfoList;
+  if (!Array.isArray(flex) || flex.length !== 0 || !Array.isArray(rows)) return false;
+  return rows.every(value => {
+    const row = asRecord(value);
+    if (!row || typeof row.type !== "string") return false;
+    const type = row.type.trim();
+    if (/^(?:Solo(?:\/Duo)?|RANKED_SOLO_5x5)$/iu.test(type) || /单\/?双排$/u.test(type)) return true;
+    // Legacy seasonal rows may include an explicit empty Flex placeholder.
+    if (!/^(?:Flex|RANKED_FLEX_SR)$/iu.test(type) && !type.endsWith("灵活排位")) return false;
+    return (row.tier === "-" || row.tier === undefined)
+      && row.wins === 0 && row.losses === 0 && (row.total === undefined || row.total === 0)
+      && (row.winPoint === undefined || row.winPoint === 0);
+  });
+}
+
 export function validateLzyumiSnapshotIdentity({
   rawProfile,
   riotName,

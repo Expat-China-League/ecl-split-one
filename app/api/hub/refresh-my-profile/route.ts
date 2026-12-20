@@ -13,6 +13,7 @@ import { LzyumiBrowserContractError } from "@/lib/lzyumi-browser-contract";
 import { replaceLzyumiSnapshotIfCurrent } from "@/lib/lzyumi-snapshot-write";
 import { ownerRefreshProfileWhere } from "@/lib/owner-refresh-profile";
 import { isLzyumiOwnerWorkerRefreshEnabled } from "@/lib/lzyumi-viewer-refresh-runtime";
+import { allowsCompatibilityRead, unsupportedRead } from "@/lib/verified-facts-policy";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "icn1";
@@ -33,6 +34,7 @@ export async function POST(request: Request) {
   if (isLzyumiOwnerWorkerRefreshEnabled()) {
     return NextResponse.json({ ok: false, code: "OWNER_WORKER_REFRESH_REQUIRED" }, { status: 409 });
   }
+  if (!allowsCompatibilityRead()) return unsupportedRead();
 
   let body: {
     rawProfile?: unknown;
