@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAccountFromRequest } from "@/lib/account-auth";
+import { rejectForeignProfileRequest } from "@/lib/private-profile-response";
 import {
   enqueueLzyumiViewerRefresh,
   inspectLzyumiViewerRefresh,
@@ -32,6 +33,8 @@ function rejectionStatus(code: string) {
 }
 
 export async function GET(request: Request) {
+  const rejected = rejectForeignProfileRequest(request);
+  if (rejected) return rejected;
   const account = await getAccountFromRequest(request);
   if (!account) return json({ message: "Not authenticated" }, 401);
 
@@ -109,6 +112,8 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const rejected = rejectForeignProfileRequest(request);
+  if (rejected) return rejected;
   const account = await getAccountFromRequest(request);
   if (!account) {
     return json({ message: "Not authenticated" }, 401);

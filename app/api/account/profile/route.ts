@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAccountFromRequest } from "@/lib/account-auth";
+import { privateProfileJson, rejectForeignProfileRequest } from "@/lib/private-profile-response";
 import { refreshAccountProfileStats } from "@/lib/account-stats-refresh";
 import { createUniqueKookVerification, getKookVerificationExpiresAt } from "@/lib/kook-verification";
 import { formatLzyumiRank, getLzyumiRankRows } from "@/lib/hub-profile";
@@ -248,6 +249,8 @@ function lzyumiData(body: ProfilePayload, result: Awaited<ReturnType<typeof reso
 }
 
 export async function GET(request: Request) {
+  const rejected = rejectForeignProfileRequest(request);
+  if (rejected) return rejected;
   return withPerformanceTrace({
     route: "api.account.profile.get",
     requestId: request.headers.get(PERFORMANCE_REQUEST_HEADER),
@@ -256,14 +259,15 @@ export async function GET(request: Request) {
 
     if (!account) {
       return trace.phaseSync("api.serialization", () =>
-        NextResponse.json({ message: "Not authenticated" }, { status: 401 }),
+        privateProfileJson({ message: "Not authenticated" }, 401),
       );
     }
 
-    const requestedView = new URL(request.url).searchParams.get("view") ?? "settings";
-    if (!["profile", "settings", "application", "reporter"].includes(requestedView)) {
+    const views = new URL(request.url).searchParams.getAll("view");
+    const requestedView = views[0] ?? "settings";
+    if (views.length > 1 || !["profile", "settings", "application", "reporter"].includes(requestedView)) {
       return trace.phaseSync("api.serialization", () =>
-        NextResponse.json({ message: "Unknown profile view" }, { status: 400 }),
+        privateProfileJson({ message: "Unknown profile view" }, 400),
       );
     }
 
@@ -303,7 +307,7 @@ export async function GET(request: Request) {
     });
 
     return trace.phaseSync("api.serialization", () =>
-      NextResponse.json({ profile }),
+      privateProfileJson({ profile }),
     );
   });
 }

@@ -5,7 +5,7 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, BarChart3, CheckCircle2, Crown, Gamepad2, RefreshCw, Sparkles, UserCircle } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useHubBootstrap } from "@/app/(hub)/hub/_components/HubBootstrapProvider";
 import {
   formatLzyumiRank as formatSharedLzyumiRank,
@@ -31,6 +31,8 @@ import {
   requestKookVerificationCode,
 } from "./client-account";
 import {
+  profileViewScope,
+  readOwnerProfile,
   runStoredProfileRefreshFlow,
   selectImplicitProfileRefreshCandidate,
 } from "./player-profile-refresh";
@@ -394,15 +396,7 @@ function shouldRefreshStats(profile: AccountProfile) {
   );
 }
 
-export default function PlayerProfileView({
-  initialProfile,
-  layoutV2Enabled = false,
-  manualRefreshPermitsEnabled = false,
-  ownerWorkerRefreshEnabled = false,
-  riotIdPrivacyEnabled = true,
-  viewerRefreshEnabled = false,
-  showPersonalMatchPreview = true,
-}: {
+type PlayerProfileViewProps = {
   initialProfile?: AccountProfile;
   layoutV2Enabled?: boolean;
   manualRefreshPermitsEnabled?: boolean;
@@ -410,13 +404,43 @@ export default function PlayerProfileView({
   riotIdPrivacyEnabled?: boolean;
   viewerRefreshEnabled?: boolean;
   showPersonalMatchPreview?: boolean;
-} = {}) {
+};
+
+export default function PlayerProfileView(props: PlayerProfileViewProps = {}) {
+  const hub = useHubBootstrap();
+  const { key, ownerId, accessToken } = profileViewScope(hub, props.initialProfile?.id);
+  return (
+    <ScopedPlayerProfile
+      key={key}
+      {...props}
+      ownerId={ownerId}
+      accessToken={accessToken}
+      hubStatus={hub.status}
+    />
+  );
+}
+
+function ScopedPlayerProfile({
+  ownerId,
+  accessToken,
+  hubStatus,
+  initialProfile,
+  layoutV2Enabled = false,
+  manualRefreshPermitsEnabled = false,
+  ownerWorkerRefreshEnabled = false,
+  riotIdPrivacyEnabled = true,
+  viewerRefreshEnabled = false,
+  showPersonalMatchPreview = true,
+}: PlayerProfileViewProps & {
+  ownerId: string | null;
+  accessToken: string | null;
+  hubStatus: ReturnType<typeof useHubBootstrap>["status"];
+}) {
   const isOwnerProfileRoute = !initialProfile;
   const useOwnerWorkerRefresh = isOwnerProfileRoute && ownerWorkerRefreshEnabled;
   const useManualRefresh = isOwnerProfileRoute && !useOwnerWorkerRefresh;
-  const { status: hubStatus, accessToken, session: hubSession } = useHubBootstrap();
-  const [loadedProfile, setLoadedProfile] = useState<AccountProfile | null>(initialProfile ?? null);
-  const [hasSession, setHasSession] = useState(Boolean(initialProfile));
+  const [loadedProfile, setLoadedProfile] = useState<AccountProfile | null>(null);
+  const hasSession = Boolean(initialProfile || accessToken);
   const [loading, setLoading] = useState(!initialProfile);
   const [profileLoadError, setProfileLoadError] = useState("");
   const [profileLoadAttempt, setProfileLoadAttempt] = useState(0);
@@ -436,66 +460,29 @@ export default function PlayerProfileView({
   const [shouldAutoReport] = useState(() =>
     typeof window !== "undefined" && window.location.search.includes("autoreport=1"),
   );
-  const profileRequestRevision = useRef(0);
-  const activeHubUserId = useRef<string | null>(null);
+  const mounted = useRef(false);
   const router = useRouter();
 
+  // Invalidate pending actions during the commit, before passive cleanup or a late navigation.
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   useEffect(() => {
-    const revision = ++profileRequestRevision.current;
-    let cancelled = false;
+    if (hubStatus === "loading") return;
     const controller = new AbortController();
-    const isCurrent = () =>
-      !cancelled && profileRequestRevision.current === revision;
-    const hubUserId = hubSession?.user.id ?? null;
-    const userChanged = activeHubUserId.current !== hubUserId;
-    activeHubUserId.current = hubUserId;
-
-    if (userChanged) {
-      setViewerRefreshResult(null);
-      setViewerRefreshStarting(false);
-    }
-
-    if (!initialProfile && userChanged) {
-      setLoading(true);
-      setLoadedProfile(null);
-      setRefreshingStats(false);
-      setStatRefreshError("");
-      setStatRefreshSucceeded(false);
-      setManualRefreshResult(null);
-    }
-
-    if (hubStatus === "loading") {
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
-
-    if (!initialProfile) setHasSession(Boolean(accessToken));
+    const isCurrent = () => mounted.current && !controller.signal.aborted;
     if (!initialProfile) setProfileLoadError("");
 
-    const fallbackProfile = initialProfile ?? null;
-    let reloadAccountProfileAfterRefresh = !initialProfile;
     void runStoredProfileRefreshFlow<AccountProfile>({
       async loadStoredProfile() {
-        if (!accessToken) {
-          return {
-            visibleProfile: fallbackProfile,
-            refreshCandidate: null,
-          };
-        }
-
-        const loaded = await loadPlayerProfile(accessToken, { signal: controller.signal });
-        const isOwnProfilePage = !initialProfile;
-        const isPublicOwner = Boolean(initialProfile && loaded?.id === initialProfile.id);
-        reloadAccountProfileAfterRefresh = isOwnProfilePage || isPublicOwner;
-
+        const loaded = await readOwnerProfile(ownerId, () =>
+          loadPlayerProfile(accessToken, { signal: controller.signal }));
         return {
-          visibleProfile: reloadAccountProfileAfterRefresh
-            ? loaded
-            : fallbackProfile,
+          visibleProfile: loaded,
           refreshCandidate: selectImplicitProfileRefreshCandidate({
-            publicProfile: fallbackProfile,
+            publicProfile: initialProfile ?? null,
             authenticatedProfile: loaded,
             manualRefreshPermitsEnabled: manualRefreshPermitsEnabled || useOwnerWorkerRefresh,
           }),
@@ -512,11 +499,12 @@ export default function PlayerProfileView({
         // Keep the established signed-browser flow. The save endpoint remains
         // authoritative for authorization and complete snapshot validation.
         const { refreshLzyumiProfile } = await loadOwnerProfileRefresh();
-        return refreshLzyumiProfile(profile, {
+        if (!isCurrent()) return null;
+        return readOwnerProfile(ownerId, () => refreshLzyumiProfile(profile, {
           targetProfileId: initialProfile?.id,
-          reloadAccountProfile: reloadAccountProfileAfterRefresh,
+          reloadAccountProfile: true,
           accessToken,
-        });
+        }));
       },
       isCurrent,
       onStoredProfile(profile) {
@@ -526,6 +514,7 @@ export default function PlayerProfileView({
         setLoading(false);
       },
       onLoadError(error) {
+        setLoadedProfile(null);
         if (!initialProfile) {
           setProfileLoadError(profileLoadErrorMessage(error));
           setLoading(false);
@@ -552,13 +541,10 @@ export default function PlayerProfileView({
       },
     });
 
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [
     accessToken,
-    hubSession?.user.id,
+    ownerId,
     hubStatus,
     initialProfile,
     manualRefreshPermitsEnabled,
@@ -566,35 +552,36 @@ export default function PlayerProfileView({
     useOwnerWorkerRefresh,
   ]);
 
+  const publicId = initialProfile?.id;
+  const statsProfileId = publicId ?? loadedProfile?.id;
   useEffect(() => {
-    const statsProfile = initialProfile ?? loadedProfile;
-    if (!statsProfile?.id) return;
+    if (!statsProfileId) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const isCurrent = () => mounted.current && !controller.signal.aborted;
     async function loadInhouseData() {
       setInhouseLoading(true);
       try {
-        const token = initialProfile ? null : accessToken;
-        const query = initialProfile ? `?profileId=${encodeURIComponent(statsProfile!.id)}` : "";
+        const token = publicId ? null : accessToken;
+        const query = publicId ? `?profileId=${encodeURIComponent(publicId)}` : "";
         const response = await fetch(`/api/hub/my-inhouse-history${query}`, {
           cache: "no-store",
+          signal: controller.signal,
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         });
         if (!response.ok) throw new Error(`Inhouse stats failed (${response.status})`);
         const data = (await response.json()) as InhouseProfileData;
-        if (!cancelled) setInhouseData(data);
+        if (isCurrent()) setInhouseData(data);
       } catch {
-        if (!cancelled) setInhouseData({ games: [], lpLedger: null, summary: null });
+        if (isCurrent()) setInhouseData({ games: [], lpLedger: null, summary: null });
       } finally {
-        if (!cancelled) setInhouseLoading(false);
+        if (isCurrent()) setInhouseLoading(false);
       }
     }
 
     loadInhouseData();
-    return () => {
-      cancelled = true;
-    };
-  }, [accessToken, initialProfile, loadedProfile?.id]);
+    return () => controller.abort();
+  }, [accessToken, publicId, statsProfileId]);
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 60000);
@@ -602,7 +589,7 @@ export default function PlayerProfileView({
   }, []);
 
   const profile = loadedProfile ?? initialProfile;
-  const workerRefreshEnabled = initialProfile ? viewerRefreshEnabled : useOwnerWorkerRefresh;
+  const workerRefreshEnabled = initialProfile ? viewerRefreshEnabled && !ownerId : useOwnerWorkerRefresh;
   const workerRefreshScope = useOwnerWorkerRefresh ? "owner" : "viewer";
   const workerTargetProfileId = workerRefreshEnabled ? initialProfile?.id ?? profile?.id : undefined;
   const workerTargetNeedsRefresh = Boolean(profile && shouldRefreshStats(profile));
@@ -629,14 +616,15 @@ export default function PlayerProfileView({
 
     const controller = new AbortController();
     void loadViewerProfileRefresh()
-      .then(({ getViewerLzyumiRefreshState }) => getViewerLzyumiRefreshState({
-        targetProfileId: workerTargetProfileId,
-        accessToken,
-        signal: controller.signal,
-        scope: workerRefreshScope,
-      }))
-      .then((result) => {
-        if (!controller.signal.aborted) {
+      .then(async ({ getViewerLzyumiRefreshState }) => {
+        if (!mounted.current || controller.signal.aborted) return;
+        const result = await getViewerLzyumiRefreshState({
+          targetProfileId: workerTargetProfileId,
+          accessToken,
+          signal: controller.signal,
+          scope: workerRefreshScope,
+        });
+        if (mounted.current && !controller.signal.aborted) {
           setViewerRefreshResult(result.status === "hidden" ? null : result);
         }
       })
@@ -658,9 +646,11 @@ export default function PlayerProfileView({
     if (!workerTargetProfileId || !accessToken || !viewerRefreshJobId) return;
 
     const controller = new AbortController();
+    const isCurrent = () => mounted.current && !controller.signal.aborted;
     let timeout: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
       const { getViewerLzyumiRefreshState } = await loadViewerProfileRefresh();
+      if (!isCurrent()) return;
       const result = await getViewerLzyumiRefreshState({
         targetProfileId: workerTargetProfileId,
         accessToken,
@@ -668,7 +658,7 @@ export default function PlayerProfileView({
         signal: controller.signal,
         scope: workerRefreshScope,
       });
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
       if (result.status === "queued" || result.status === "refreshing") {
         setViewerRefreshResult(result);
         timeout = setTimeout(poll, 2500);
@@ -688,7 +678,7 @@ export default function PlayerProfileView({
           signal: controller.signal,
           scope: workerRefreshScope,
         });
-        if (controller.signal.aborted) return;
+        if (!isCurrent()) return;
         setViewerRefreshResult(
           availability.status === "hidden" ? result : availability,
         );
@@ -699,7 +689,7 @@ export default function PlayerProfileView({
 
     timeout = setTimeout(() => {
       void poll().catch(() => {
-        if (!controller.signal.aborted) {
+        if (isCurrent()) {
           setViewerRefreshResult({
             status: "failure",
             code: "STATUS_NETWORK_ERROR",
@@ -890,12 +880,14 @@ export default function PlayerProfileView({
   const selectedSeasonStats = rankedQueue === "solo" ? seasonStats.solo : seasonStats.flex;
 
   async function requestFreshKookCode() {
+    if (!mounted.current || !ownerId || !accessToken) return;
     setCodeRequesting(true);
     setVerificationMessage("");
     setVerificationError("");
 
     try {
       const nextVerification = await requestKookVerificationCode(accessToken);
+      if (!mounted.current) return;
       setLoadedProfile((current) =>
         current
           ? {
@@ -915,7 +907,7 @@ export default function PlayerProfileView({
   }
 
   async function manuallyRefreshLeagueData() {
-    if (!accessToken) {
+    if (!mounted.current || !ownerId || !accessToken) {
       setStatRefreshError("Your session expired. Please log in again.");
       return;
     }
@@ -927,28 +919,26 @@ export default function PlayerProfileView({
 
     try {
       const { runManualLzyumiRefresh } = await loadManualProfileRefresh();
+      if (!mounted.current) return;
       const result = await runManualLzyumiRefresh({
         targetProfileId: ownerProfileId,
         accessToken,
         expectedRiotId: ownerExpectedRiotId,
         expectedAreaId: ownerExpectedAreaId,
       });
+      if (!mounted.current) return;
       setManualRefreshResult(result);
 
-      if (result.status !== "success") {
-        if (result.status === "up-to-date") {
-          const current = await loadPlayerProfile(accessToken);
-          if (current) setLoadedProfile(current);
-          setNow(Date.now());
-        }
+      if (result.status !== "success" && result.status !== "up-to-date") {
         if (result.status === "failure") setStatRefreshError(result.message);
         return;
       }
 
-      const refreshed = await loadPlayerProfile(accessToken);
-      if (refreshed) setLoadedProfile(refreshed);
+      const refreshed = await readOwnerProfile(ownerId, () => loadPlayerProfile(accessToken));
+      if (!mounted.current) return;
+      setLoadedProfile(refreshed);
       setNow(Date.now());
-      setStatRefreshSucceeded(true);
+      setStatRefreshSucceeded(result.status === "success" && Boolean(refreshed));
     } catch {
       setStatRefreshError(
         "League data could not be refreshed. Your previous snapshot was kept.",
@@ -959,15 +949,17 @@ export default function PlayerProfileView({
   }
 
   async function refreshWorkerLeagueData() {
-    if (!workerTargetProfileId || !accessToken) return;
+    if (!mounted.current || !workerTargetProfileId || !accessToken) return;
     setViewerRefreshStarting(true);
     try {
       const { startViewerLzyumiRefresh } = await loadViewerProfileRefresh();
+      if (!mounted.current) return;
       const result = await startViewerLzyumiRefresh({
         targetProfileId: workerTargetProfileId,
         accessToken,
         scope: workerRefreshScope,
       });
+      if (!mounted.current) return;
       setViewerRefreshResult(result.status === "hidden" ? null : result);
     } finally {
       setViewerRefreshStarting(false);
