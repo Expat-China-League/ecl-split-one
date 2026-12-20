@@ -89,18 +89,37 @@ function parseLzyumiGameTime(game, referenceDate) {
   return candidate;
 }
 
+// The finder searches a few China calendar days around a requested date.
+// The backfill parser above uses a different, historical reference point.
+function finderTime(game, days) {
+  const raw = `${game?.titleTime ?? ""} ${game?.title ?? ""}`;
+  const times = Array.from(raw.matchAll(/(?:^|[^\d-])(?:(\d{4})-)?(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])/g));
+  const match = times.find(time => time[1]) ?? times[0];
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second = "00"] = match;
+  const date = days.get(`${month.padStart(2, "0")}-${day.padStart(2, "0")}`);
+  if (!date || (year && year !== date.slice(0, 4)) || +hour > 23 || +minute > 59 || +second > 59) return null;
+  return Date.parse(`${date}T${hour.padStart(2, "0")}:${minute}:${second}+08:00`);
+}
+
 function selectGameFinderCandidates(games, targetDate, dayWindow, limit = 12) {
-  const anchor = new Date(`${targetDate}T00:00:00+08:00`);
-  const dayMs = 24 * 60 * 60 * 1000;
-  const since = new Date(anchor.getTime() - dayWindow * dayMs);
-  const until = new Date(anchor.getTime() + (dayWindow + 1) * dayMs - 1);
+  // Enumerate calendar labels in UTC to avoid host timezone/DST changes.
+  // Only actual days in the bounded window can supply a missing year.
+  const anchor = new Date(`${targetDate}T00:00:00Z`);
+  if (![0, 1, 3].includes(dayWindow) || !Number.isFinite(anchor.getTime()) ||
+      anchor.toISOString().slice(0, 10) !== targetDate) return [];
+  const days = new Map();
+  for (let offset = -dayWindow; offset <= dayWindow; offset++) {
+    const date = new Date(anchor.getTime() + offset * 86_400_000).toISOString().slice(0, 10);
+    days.set(date.slice(5), date);
+  }
   return games
-    .map((game) => ({ game, playedAt: parseLzyumiGameTime(game, anchor) }))
-    .filter(({ playedAt }) => playedAt && playedAt >= since && playedAt <= until)
+    .map((game) => ({ game, playedAt: finderTime(game, days) }))
+    .filter(({ playedAt }) => Number.isFinite(playedAt))
     .sort((left, right) => {
       const customDifference = Number(customGameEvidence(right.game, null).isCustomCandidate)
         - Number(customGameEvidence(left.game, null).isCustomCandidate);
-      return customDifference || right.playedAt.getTime() - left.playedAt.getTime();
+      return customDifference || right.playedAt - left.playedAt;
     })
     .slice(0, Math.max(1, Math.min(12, limit)))
     .map(({ game }) => game);

@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const test = require("node:test");
 const { createGameFinderBroker } = require("../game-finder-broker.cjs");
+const { selectGameFinderCandidates } = require("../backfill-discovery.cjs");
 const { createGameFinderBrokerRequestHandler } = require("../game-finder-broker-server.cjs");
 
 const SECRET = "synthetic-broker-secret";
@@ -125,6 +126,31 @@ test("game finder returns only bounded custom-game evidence for the verified ide
     [1001, 2001, 3001, 4001, 5001, 6001, 7001],
   );
   assert.doesNotMatch(JSON.stringify(result), /private-open-id|must-not-leave-broker/i);
+});
+
+test("the broker preserves the selected game and China clock across New Year on both servers", async () => {
+  for (const areaId of [1, 31]) {
+    const adjacent = { ...game, gameId: "adjacent", titleTime: "01-01 00:01" };
+    const history = [adjacent, { ...game, gameId: "old", titleTime: "2026-01-01 00:01" }];
+    const search = createGameFinderBroker({
+      secret: SECRET,
+      findCustomGames(input) {
+        const fixture = findCustomGames(input);
+        const selected = selectGameFinderCandidates(history, input.targetDate, input.dayWindow);
+        return {
+          ...fixture, historyCount: history.length, detailsChecked: selected.length,
+          games: selected.map(card => ({ game: card, detail: fixture.games[0].detail })),
+        };
+      },
+    });
+    const result = await search({
+      authorization: AUTHORIZATION, subject: SUBJECT, body: { ...query, areaId, targetDate: "2026-12-31" },
+    });
+    assert.equal(result.areaId, areaId);
+    assert.equal(result.detailsChecked, 1);
+    assert.deepEqual(result.games.map(row => row.game), [adjacent]);
+    assert.equal(result.games[0].detail.data.rosterShape, "5v5");
+  }
 });
 
 test("game finder retains complete non-ranked 3v3 and 4v4 evidence", async () => {
